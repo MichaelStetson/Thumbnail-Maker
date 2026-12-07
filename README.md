@@ -2,6 +2,14 @@
 
 The easiest way to make clean Minecraft YouTube thumbnails in the style of **[@AssCheats](https://www.youtube.com/@AssCheats/)**, built in Rust with instant live preview and zero Paint.NET/Photoshop hassle.
 
+![Auto Thumbnail Maker Editor](docs/editor.png)
+
+## Example Thumbnails
+
+| Neon Tri-Glow (`Ctrl+4`) | Sunset Fire | Emerald Ice |
+| :---: | :---: | :---: |
+| ![Neon Tri-Glow Example](docs/example_neon.jpg) | ![Sunset Fire Example](docs/example_sunset.jpg) | ![Emerald Ice Example](docs/example_emerald.jpg) |
+
 ## Features
 
 - **1280x720 YouTube-ready export:** crisp PNG/JPG export in one click (`Ctrl+E`).
@@ -35,9 +43,10 @@ The compiled executable will be at `target/release/thumbnail-maker.exe` (or `tar
 | Paste image from clipboard (`Win+V` supported) | `Ctrl+V` |
 | Open background image / `.pdn` | `Ctrl+O` |
 | Export thumbnail (`1280x720` PNG) | `Ctrl+E` |
+| Duplicate selected layer | `Ctrl+J` |
 | Quick style presets | `Ctrl+1` - `Ctrl+8` |
-| Move text / badge | Drag directly on preview |
-| Resize text | Scroll wheel over canvas |
+| Move text / overlay / background | Drag directly on preview |
+| Resize selected layer | Scroll wheel over canvas |
 
 ## CLI Mode
 
