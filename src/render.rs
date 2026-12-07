@@ -3,10 +3,10 @@ use crate::model::{
     BlurSettings, ColorGradeSettings, FrameSettings, MaskBrushStroke, OuterRimMode, OverlayLayer,
     TextAlign, TextLayer, ThumbnailProject,
 };
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::f32::consts::PI;
+use std::sync::Arc;
 
 /// Bounding box in normalized canvas coordinates [0..1] for direct canvas hit-testing.
 #[derive(Debug, Clone, Copy)]
@@ -19,20 +19,152 @@ pub struct LayerBounds {
     pub max_y: f32,
 }
 
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn align_tag(a: TextAlign) -> u8 {
+    match a {
+        TextAlign::Left => 0,
+        TextAlign::Center => 1,
+        TextAlign::Right => 2,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct BgCacheKey {
     w: u32,
     h: u32,
     bg_version: u64,
+    has_source_bg: bool,
     blur: BlurSettings,
     grade: ColorGradeSettings,
     frame: FrameSettings,
     strokes: Vec<MaskBrushStroke>,
+    effective_samples: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SharpBaseKey {
+    w: u32,
+    h: u32,
+    bg_version: u64,
+    has_source_bg: bool,
+    grade: ColorGradeSettings,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ZoomBlurKey {
+    base: SharpBaseKey,
+    zoom_blur_bits: u32,
+    center_x_bits: u32,
+    center_y_bits: u32,
+    effective_samples: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RadialBlurKey {
+    zoom: ZoomBlurKey,
+    radial_blur_deg_bits: u32,
+    center_x_bits: u32,
+    center_y_bits: u32,
+    effective_samples: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Stage1BlurKey {
+    radial: RadialBlurKey,
+    gaussian_blur_bits: u32,
+    center_sharp_radius_bits: u32,
+    center_sharp_feather_bits: u32,
+    center_x_bits: u32,
+    center_y_bits: u32,
+    strokes: Vec<MaskBrushStroke>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RimCacheKey {
+    w: u32,
+    h: u32,
+    bg_version: u64,
+    has_source_bg: bool,
+    rim_grade: ColorGradeSettings,
+    rim_mode: OuterRimMode,
+    rim_blur_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BorderMaskKey {
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    border_thickness_bits: u32,
+    border_shadow_blur_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    text_id: u64,
+    text: String,
+    font_name: String,
+    font_size_bits: u32,
+    align: u8,
+    letter_spacing_bits: u32,
+    line_height_bits: u32,
+    use_gradient: bool,
+    color_start: [u8; 3],
+    color_mid: Option<[u8; 3]>,
+    color_end: [u8; 3],
+    angle_deg_bits: u32,
+    shadow_enabled: bool,
+    shadow_color: [u8; 3],
+    shadow_offset_x_bits: u32,
+    shadow_offset_y_bits: u32,
+    shadow_blur_bits: u32,
+    shadow_opacity_bits: u32,
+    glow_enabled: bool,
+    glow_match_text: bool,
+    glow_color: [u8; 3],
+    glow_radius_bits: u32,
+    glow_intensity_bits: u32,
+    outline_enabled: bool,
+    outline_color: [u8; 3],
+    outline_width_bits: u32,
+    scale_bits: u32,
+}
+
+struct CachedTextSprite {
+    buf_w: usize,
+    buf_h: usize,
+    ink_w: usize,
+    ink_h: usize,
+    pad: usize,
+    out_rgba: Vec<f32>,
 }
 
 pub struct RenderEngine {
+    // Full Stage-1 final cache (instant hit when dragging text/overlays)
     bg_cache_key: Option<BgCacheKey>,
     bg_cache_img: Option<RgbaImage>,
+
+    // Granular Stage-1 sub-caches
+    placeholder_cache: Option<((u32, u32), Arc<RgbaImage>)>,
+    sharp_base_cache: Option<(SharpBaseKey, Arc<RgbaImage>)>,
+    zoom_blur_cache: Option<(ZoomBlurKey, Arc<RgbaImage>)>,
+    radial_blur_cache: Option<(RadialBlurKey, Arc<RgbaImage>)>,
+    stage1_blur_cache: Option<(Stage1BlurKey, Arc<RgbaImage>)>,
+    rim_cache: Option<(RimCacheKey, Option<Arc<RgbaImage>>)>,
+    border_mask_cache: Option<(BorderMaskKey, Arc<(Vec<f32>, f32)>)>,
+
+    // Stage-2 caches
+    text_raster_cache: HashMap<TextCacheKey, CachedTextSprite>,
     overlay_cache: HashMap<String, RgbaImage>,
 }
 
@@ -41,6 +173,14 @@ impl RenderEngine {
         Self {
             bg_cache_key: None,
             bg_cache_img: None,
+            placeholder_cache: None,
+            sharp_base_cache: None,
+            zoom_blur_cache: None,
+            radial_blur_cache: None,
+            stage1_blur_cache: None,
+            rim_cache: None,
+            border_mask_cache: None,
+            text_raster_cache: HashMap::new(),
             overlay_cache: HashMap::new(),
         }
     }
@@ -48,6 +188,13 @@ impl RenderEngine {
     pub fn invalidate_bg_cache(&mut self) {
         self.bg_cache_key = None;
         self.bg_cache_img = None;
+        self.placeholder_cache = None;
+        self.sharp_base_cache = None;
+        self.zoom_blur_cache = None;
+        self.radial_blur_cache = None;
+        self.stage1_blur_cache = None;
+        self.rim_cache = None;
+        self.border_mask_cache = None;
     }
 
     pub fn preload_overlay(&mut self, path: &str) -> Result<(), String> {
@@ -70,29 +217,37 @@ impl RenderEngine {
         h: u32,
         use_cache: bool,
     ) -> (RgbaImage, Vec<LayerBounds>) {
+        self.render_ex(project, source_bg, bg_version, fonts, w, h, use_cache, false)
+    }
+
+    /// Extended render supporting `interactive` mode (lower blur sample cap while dragging sliders).
+    pub fn render_ex(
+        &mut self,
+        project: &ThumbnailProject,
+        source_bg: Option<&RgbaImage>,
+        bg_version: u64,
+        fonts: &mut FontLibrary,
+        w: u32,
+        h: u32,
+        use_cache: bool,
+        interactive: bool,
+    ) -> (RgbaImage, Vec<LayerBounds>) {
+        if w == 0 || h == 0 {
+            return (RgbaImage::new(w, h), Vec::new());
+        }
+
         let scale = h as f32 / 1080.0;
+        let effective_samples = if interactive {
+            project.blur.quality_samples.min(8).clamp(6, 8)
+        } else {
+            project.blur.quality_samples.clamp(8, 64)
+        };
 
         // Stage 1: Background + Grade + Blurs + Sharp Mask + Inset Frame
         let mut canvas = if use_cache {
-            let key = BgCacheKey {
-                w,
-                h,
-                bg_version,
-                blur: project.blur.clone(),
-                grade: project.grade.clone(),
-                frame: project.frame.clone(),
-                strokes: project.sharp_strokes.clone(),
-            };
-            if self.bg_cache_key.as_ref() == Some(&key) {
-                self.bg_cache_img.clone().unwrap()
-            } else {
-                let stage1 = build_stage1(project, source_bg, w, h, scale);
-                self.bg_cache_key = Some(key);
-                self.bg_cache_img = Some(stage1.clone());
-                stage1
-            }
+            self.build_stage1_cached(project, source_bg, bg_version, w, h, scale, effective_samples)
         } else {
-            build_stage1(project, source_bg, w, h, scale)
+            build_stage1_uncached(project, source_bg, w, h, scale, effective_samples)
         };
 
         let mut bounds = Vec::new();
@@ -117,12 +272,27 @@ impl RenderEngine {
             }
         }
 
-        // Stage 2B: Text layers
+        // Stage 2B: Text layers (cached rasterized sprite -> <1ms compositing on move/rotate/blur!)
         for text in &project.texts {
             if text.visible && !text.text.trim().is_empty() {
-                if let Some(font) = fonts.load_font(&text.font_name) {
-                    if let Some(b) = composite_text_layer(&mut canvas, text, &font, scale) {
-                        bounds.push(b);
+                if use_cache {
+                    let key = make_text_cache_key(text, scale);
+                    if !self.text_raster_cache.contains_key(&key) {
+                        if let Some(font) = fonts.load_font(&text.font_name) {
+                            if let Some(sprite) = rasterize_text_sprite(text, &font, scale) {
+                                if self.text_raster_cache.len() >= 16 {
+                                    self.text_raster_cache.clear();
+                                }
+                                self.text_raster_cache.insert(key.clone(), sprite);
+                            }
+                        }
+                    }
+                    if let Some(sprite) = self.text_raster_cache.get(&key) {
+                        bounds.push(composite_text_sprite(&mut canvas, text, sprite));
+                    }
+                } else if let Some(font) = fonts.load_font(&text.font_name) {
+                    if let Some(sprite) = rasterize_text_sprite(text, &font, scale) {
+                        bounds.push(composite_text_sprite(&mut canvas, text, &sprite));
                     }
                 }
             }
@@ -141,13 +311,320 @@ impl RenderEngine {
 
         (canvas, bounds)
     }
+
+    fn get_placeholder(&mut self, w: u32, h: u32) -> Arc<RgbaImage> {
+        if let Some(((cw, ch), ref img)) = self.placeholder_cache {
+            if cw == w && ch == h {
+                return Arc::clone(img);
+            }
+        }
+        let img = Arc::new(make_placeholder_bg(w, h));
+        self.placeholder_cache = Some(((w, h), Arc::clone(&img)));
+        img
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_stage1_cached(
+        &mut self,
+        project: &ThumbnailProject,
+        source_bg: Option<&RgbaImage>,
+        bg_version: u64,
+        w: u32,
+        h: u32,
+        scale: f32,
+        effective_samples: u32,
+    ) -> RgbaImage {
+        let has_source_bg = source_bg.is_some();
+
+        // Fast path: full Stage-1 cache hit (e.g. dragging text or overlays)
+        let full_key = BgCacheKey {
+            w,
+            h,
+            bg_version,
+            has_source_bg,
+            blur: project.blur.clone(),
+            grade: project.grade.clone(),
+            frame: project.frame.clone(),
+            strokes: project.sharp_strokes.clone(),
+            effective_samples,
+        };
+        if self.bg_cache_key.as_ref() == Some(&full_key) {
+            if let Some(ref img) = self.bg_cache_img {
+                return img.clone();
+            }
+        }
+
+        // Stage 1A: sharp_base_cache (w, h, bg_version, grade)
+        let sharp_key = SharpBaseKey {
+            w,
+            h,
+            bg_version,
+            has_source_bg,
+            grade: project.grade.clone(),
+        };
+        let sharp_base: Arc<RgbaImage> = match self.sharp_base_cache {
+            Some((ref k, ref img)) if *k == sharp_key => Arc::clone(img),
+            _ => {
+                let ph;
+                let src_ref = match source_bg {
+                    Some(s) => s,
+                    None => {
+                        ph = self.get_placeholder(w, h);
+                        ph.as_ref()
+                    }
+                };
+                let img = Arc::new(fit_and_grade_bg(src_ref, w, h, &project.grade));
+                self.sharp_base_cache = Some((sharp_key.clone(), Arc::clone(&img)));
+                img
+            }
+        };
+
+        // Stage 1B: zoom_blur_cache
+        let zoom_active = project.blur.zoom_blur > 0.25;
+        let zoom_key = ZoomBlurKey {
+            base: sharp_key,
+            zoom_blur_bits: if zoom_active {
+                f32_bits(project.blur.zoom_blur)
+            } else {
+                0
+            },
+            center_x_bits: if zoom_active {
+                f32_bits(project.blur.center_x)
+            } else {
+                0
+            },
+            center_y_bits: if zoom_active {
+                f32_bits(project.blur.center_y)
+            } else {
+                0
+            },
+            effective_samples: if zoom_active { effective_samples } else { 0 },
+        };
+        let after_zoom: Arc<RgbaImage> = if !zoom_active {
+            Arc::clone(&sharp_base)
+        } else {
+            match self.zoom_blur_cache {
+                Some((ref k, ref img)) if *k == zoom_key => Arc::clone(img),
+                _ => {
+                    let img = Arc::new(apply_zoom_blur(
+                        &sharp_base,
+                        project.blur.zoom_blur,
+                        project.blur.center_x,
+                        project.blur.center_y,
+                        effective_samples,
+                    ));
+                    self.zoom_blur_cache = Some((zoom_key.clone(), Arc::clone(&img)));
+                    img
+                }
+            }
+        };
+
+        // Stage 1C: radial_blur_cache
+        let radial_active = project.blur.radial_blur_deg > 0.05;
+        let radial_key = RadialBlurKey {
+            zoom: zoom_key,
+            radial_blur_deg_bits: if radial_active {
+                f32_bits(project.blur.radial_blur_deg)
+            } else {
+                0
+            },
+            center_x_bits: if radial_active {
+                f32_bits(project.blur.center_x)
+            } else {
+                0
+            },
+            center_y_bits: if radial_active {
+                f32_bits(project.blur.center_y)
+            } else {
+                0
+            },
+            effective_samples: if radial_active { effective_samples } else { 0 },
+        };
+        let after_radial: Arc<RgbaImage> = if !radial_active {
+            Arc::clone(&after_zoom)
+        } else {
+            match self.radial_blur_cache {
+                Some((ref k, ref img)) if *k == radial_key => Arc::clone(img),
+                _ => {
+                    let img = Arc::new(apply_radial_blur(
+                        &after_zoom,
+                        project.blur.radial_blur_deg,
+                        project.blur.center_x,
+                        project.blur.center_y,
+                        effective_samples,
+                    ));
+                    self.radial_blur_cache = Some((radial_key.clone(), Arc::clone(&img)));
+                    img
+                }
+            }
+        };
+
+        // Stage 1D: stage1_blur_cache (Gaussian blur + sharp center/strokes cutout)
+        let gauss_active = project.blur.gaussian_blur > 0.1;
+        let center_mask_active = project.blur.center_sharp_radius > 0.005;
+        let sharp_mask_active = center_mask_active || !project.sharp_strokes.is_empty();
+        let stage1_blur_key = Stage1BlurKey {
+            radial: radial_key,
+            gaussian_blur_bits: if gauss_active {
+                f32_bits(project.blur.gaussian_blur)
+            } else {
+                0
+            },
+            center_sharp_radius_bits: if center_mask_active {
+                f32_bits(project.blur.center_sharp_radius)
+            } else {
+                0
+            },
+            center_sharp_feather_bits: if center_mask_active {
+                f32_bits(project.blur.center_sharp_feather)
+            } else {
+                0
+            },
+            center_x_bits: if center_mask_active {
+                f32_bits(project.blur.center_x)
+            } else {
+                0
+            },
+            center_y_bits: if center_mask_active {
+                f32_bits(project.blur.center_y)
+            } else {
+                0
+            },
+            strokes: project.sharp_strokes.clone(),
+        };
+        let stage1_blur: Arc<RgbaImage> = if !gauss_active && !sharp_mask_active {
+            Arc::clone(&after_radial)
+        } else {
+            match self.stage1_blur_cache {
+                Some((ref k, ref img)) if *k == stage1_blur_key => Arc::clone(img),
+                _ => {
+                    let mut blurred = if gauss_active {
+                        let radius = (project.blur.gaussian_blur * scale).max(0.5);
+                        gaussian_blur_rgba(&after_radial, radius)
+                    } else {
+                        (*after_radial).clone()
+                    };
+                    if sharp_mask_active {
+                        apply_sharp_mask(
+                            &mut blurred,
+                            &sharp_base,
+                            &project.blur,
+                            &project.sharp_strokes,
+                        );
+                    }
+                    let img = Arc::new(blurred);
+                    self.stage1_blur_cache = Some((stage1_blur_key, Arc::clone(&img)));
+                    img
+                }
+            }
+        };
+
+        let mut canvas = (*stage1_blur).clone();
+
+        // Stage 1E & 1F: Signature Inset Frame
+        if project.frame.enabled {
+            let mx = ((project.frame.margin_x * scale).round() as u32).min(w / 3);
+            let my = ((project.frame.margin_y * scale).round() as u32).min(h / 3);
+            if mx > 0 || my > 0 {
+                // Stage 1E: rim_cache
+                let rim_grade = make_rim_grade(&project.grade, &project.frame);
+                let rim_blur_bits = if project.frame.rim_mode == OuterRimMode::LightlyBlurred {
+                    f32_bits(project.frame.rim_blur)
+                } else {
+                    0
+                };
+                let rim_key = RimCacheKey {
+                    w,
+                    h,
+                    bg_version,
+                    has_source_bg,
+                    rim_grade: rim_grade.clone(),
+                    rim_mode: project.frame.rim_mode,
+                    rim_blur_bits,
+                };
+                let rim_opt: Option<Arc<RgbaImage>> = match self.rim_cache {
+                    Some((ref k, ref opt)) if *k == rim_key => opt.as_ref().map(Arc::clone),
+                    _ => {
+                        let computed = if project.frame.rim_mode == OuterRimMode::SolidColor {
+                            None
+                        } else {
+                            let ph;
+                            let src_ref = match source_bg {
+                                Some(s) => s,
+                                None => {
+                                    ph = self.get_placeholder(w, h);
+                                    ph.as_ref()
+                                }
+                            };
+                            compute_rim_image(src_ref, w, h, &rim_grade, &project.frame, scale)
+                                .map(Arc::new)
+                        };
+                        self.rim_cache = Some((rim_key, computed.as_ref().map(Arc::clone)));
+                        computed
+                    }
+                };
+
+                // Stage 1F: border_mask_cache
+                let border_active =
+                    project.frame.border_opacity > 0.005 && project.frame.border_thickness > 0.1;
+                let border_mask_arc: Option<Arc<(Vec<f32>, f32)>> = if border_active {
+                    let bkey = BorderMaskKey {
+                        w,
+                        h,
+                        mx,
+                        my,
+                        border_thickness_bits: f32_bits(project.frame.border_thickness),
+                        border_shadow_blur_bits: f32_bits(project.frame.border_shadow_blur),
+                    };
+                    match self.border_mask_cache {
+                        Some((ref k, ref arc)) if *k == bkey => Some(Arc::clone(arc)),
+                        _ => {
+                            let computed = Arc::new(compute_border_mask(
+                                w,
+                                h,
+                                mx,
+                                my,
+                                project.frame.border_thickness,
+                                project.frame.border_shadow_blur,
+                                scale,
+                            ));
+                            self.border_mask_cache = Some((bkey, Arc::clone(&computed)));
+                            Some(computed)
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let border_mask_ref = border_mask_arc
+                    .as_ref()
+                    .map(|arc| (arc.0.as_slice(), arc.1));
+                apply_inset_frame_with_caches(
+                    &mut canvas,
+                    rim_opt.as_deref(),
+                    border_mask_ref,
+                    &project.frame,
+                    mx,
+                    my,
+                    scale,
+                );
+            }
+        }
+
+        self.bg_cache_key = Some(full_key);
+        self.bg_cache_img = Some(canvas.clone());
+        canvas
+    }
 }
 
 /// Generate a sleek dark synthetic background when no screenshot is loaded yet.
 pub fn make_placeholder_bg(w: u32, h: u32) -> RgbaImage {
     let mut img = RgbaImage::new(w, h);
-    let wf = w.max(1) as f32;
-    let hf = h.max(1) as f32;
+    if w == 0 || h == 0 {
+        return img;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
     img.as_mut()
         .par_chunks_mut((w as usize) * 4)
         .enumerate()
@@ -175,15 +652,100 @@ pub fn make_placeholder_bg(w: u32, h: u32) -> RgbaImage {
     img
 }
 
-fn build_stage1(
+fn make_rim_grade(grade: &ColorGradeSettings, frame: &FrameSettings) -> ColorGradeSettings {
+    ColorGradeSettings {
+        bg_zoom: grade.bg_zoom,
+        bg_pan_x: grade.bg_pan_x,
+        bg_pan_y: grade.bg_pan_y,
+        brightness: grade.brightness + frame.rim_brightness,
+        contrast: frame.rim_contrast,
+        saturation: grade.saturation,
+        darken: 0.0,
+        vignette_strength: 0.0,
+        vignette_softness: 0.5,
+    }
+}
+
+fn compute_rim_image(
+    src_ref: &RgbaImage,
+    w: u32,
+    h: u32,
+    rim_grade: &ColorGradeSettings,
+    frame: &FrameSettings,
+    scale: f32,
+) -> Option<RgbaImage> {
+    match frame.rim_mode {
+        OuterRimMode::SharpScreenshot => Some(fit_and_grade_bg(src_ref, w, h, rim_grade)),
+        OuterRimMode::LightlyBlurred => {
+            let rim_base = fit_and_grade_bg(src_ref, w, h, rim_grade);
+            if frame.rim_blur > 0.1 {
+                Some(gaussian_blur_rgba(&rim_base, (frame.rim_blur * scale).max(0.5)))
+            } else {
+                Some(rim_base)
+            }
+        }
+        OuterRimMode::SolidColor => None,
+    }
+}
+
+fn compute_border_mask(
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    border_thickness: f32,
+    border_shadow_blur: f32,
+    scale: f32,
+) -> (Vec<f32>, f32) {
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut mask = vec![0.0f32; wu * hu];
+    let half_t = (border_thickness * scale * 0.5).max(0.75);
+    let left = mx as f32;
+    let right = (w - mx) as f32;
+    let top = my as f32;
+    let bottom = (h - my) as f32;
+
+    mask.par_chunks_mut(wu).enumerate().for_each(|(y, row)| {
+        let yf = y as f32 + 0.5;
+        let on_h_edge = (yf - top).abs() <= half_t || (yf - bottom).abs() <= half_t;
+        let within_y = yf >= top - half_t && yf <= bottom + half_t;
+        if !within_y {
+            return;
+        }
+        for (x, cell) in row.iter_mut().enumerate() {
+            let xf = x as f32 + 0.5;
+            if xf < left - half_t || xf > right + half_t {
+                continue;
+            }
+            let on_v_edge = (xf - left).abs() <= half_t || (xf - right).abs() <= half_t;
+            if on_h_edge || on_v_edge {
+                *cell = 1.0;
+            }
+        }
+    });
+
+    let blur_r = border_shadow_blur * scale;
+    if blur_r > 0.4 {
+        gaussian_blur_f32_channel(&mut mask, wu, hu, blur_r);
+    }
+
+    let max_v = mask
+        .par_iter()
+        .cloned()
+        .reduce(|| 0.0f32, f32::max)
+        .max(0.001);
+    (mask, max_v)
+}
+
+fn build_stage1_uncached(
     project: &ThumbnailProject,
     source_bg: Option<&RgbaImage>,
     w: u32,
     h: u32,
     scale: f32,
+    samples: u32,
 ) -> RgbaImage {
-    // 1. Fit base background (both un-darkened raw fit for the bright outer border rim,
-    //    and color-graded fit for the inner canvas!)
     let ph_opt = if source_bg.is_none() {
         Some(make_placeholder_bg(w, h))
     } else {
@@ -192,9 +754,7 @@ fn build_stage1(
     let src_ref = source_bg.unwrap_or_else(|| ph_opt.as_ref().unwrap());
     let sharp_base = fit_and_grade_bg(src_ref, w, h, &project.grade);
 
-    // 2. Apply Paint.NET-style Zoom Blur, Radial (Spin) Blur, and Gaussian Blur across the WHOLE image!
     let mut blurred = sharp_base.clone();
-    let samples = project.blur.quality_samples.clamp(8, 64);
 
     if project.blur.zoom_blur > 0.25 {
         blurred = apply_zoom_blur(
@@ -221,7 +781,6 @@ fn build_stage1(
         blurred = gaussian_blur_rgba(&blurred, radius);
     }
 
-    // 3. Apply optional Center Focus Safe Zone + Hand-Painted Sharp Cutout Mask
     if project.blur.center_sharp_radius > 0.005 || !project.sharp_strokes.is_empty() {
         apply_sharp_mask(
             &mut blurred,
@@ -231,21 +790,38 @@ fn build_stage1(
         );
     }
 
-    // 4. Apply Signature Paint.NET Inset Border Frame (blurred + brightened outer border!)
     if project.frame.enabled {
-        let rim_grade = ColorGradeSettings {
-            bg_zoom: project.grade.bg_zoom,
-            bg_pan_x: project.grade.bg_pan_x,
-            bg_pan_y: project.grade.bg_pan_y,
-            brightness: project.grade.brightness + project.frame.rim_brightness,
-            contrast: project.frame.rim_contrast,
-            saturation: project.grade.saturation,
-            darken: 0.0,
-            vignette_strength: 0.0,
-            vignette_softness: 0.5,
-        };
-        let rim_base = fit_and_grade_bg(src_ref, w, h, &rim_grade);
-        apply_inset_frame(&mut blurred, &rim_base, &project.frame, scale);
+        let mx = ((project.frame.margin_x * scale).round() as u32).min(w / 3);
+        let my = ((project.frame.margin_y * scale).round() as u32).min(h / 3);
+        if mx > 0 || my > 0 {
+            let rim_grade = make_rim_grade(&project.grade, &project.frame);
+            let rim_src = compute_rim_image(src_ref, w, h, &rim_grade, &project.frame, scale);
+            let border_mask = if project.frame.border_opacity > 0.005
+                && project.frame.border_thickness > 0.1
+            {
+                Some(compute_border_mask(
+                    w,
+                    h,
+                    mx,
+                    my,
+                    project.frame.border_thickness,
+                    project.frame.border_shadow_blur,
+                    scale,
+                ))
+            } else {
+                None
+            };
+            let border_mask_ref = border_mask.as_ref().map(|(m, mv)| (m.as_slice(), *mv));
+            apply_inset_frame_with_caches(
+                &mut blurred,
+                rim_src.as_ref(),
+                border_mask_ref,
+                &project.frame,
+                mx,
+                my,
+                scale,
+            );
+        }
     }
 
     blurred
@@ -257,10 +833,15 @@ fn fit_and_grade_bg(
     dst_h: u32,
     grade: &ColorGradeSettings,
 ) -> RgbaImage {
-    let sw = src.width().max(1) as f32;
-    let sh = src.height().max(1) as f32;
-    let dw = dst_w.max(1) as f32;
-    let dh = dst_h.max(1) as f32;
+    let mut out = RgbaImage::new(dst_w, dst_h);
+    if dst_w == 0 || dst_h == 0 || src.width() == 0 || src.height() == 0 {
+        return out;
+    }
+
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    let dw = dst_w as f32;
+    let dh = dst_h as f32;
 
     // Cover-fit aspect scaling + user zoom
     let cover = (dw / sw).max(dh / sh);
@@ -276,10 +857,10 @@ fn fit_and_grade_bg(
     let sw_i = src.width() as i32;
     let sh_i = src.height() as i32;
 
-    let mut out = RgbaImage::new(dst_w, dst_h);
     let vig_str = grade.vignette_strength.clamp(0.0, 1.0);
     let vig_soft = grade.vignette_softness.clamp(0.15, 1.5);
     let dark_mul = (1.0 - grade.darken.clamp(0.0, 0.85)).max(0.05);
+    let inv_255 = 1.0 / 255.0;
 
     out.as_mut()
         .par_chunks_mut((dst_w as usize) * 4)
@@ -292,12 +873,12 @@ fn fit_and_grade_bg(
             for x in 0..dst_w as usize {
                 let xf = x as f32;
                 let sx = src_cx + (xf - dst_cx) * inv_scale;
-                let [mut r, mut g, mut b, _] = sample_bilinear_f32(src_buf, sw_i, sh_i, sx, sy);
+                let [mut r, mut g, mut b] = sample_bilinear_rgb(src_buf, sw_i, sh_i, sx, sy);
 
                 // Normalize 0..1
-                r /= 255.0;
-                g /= 255.0;
-                b /= 255.0;
+                r *= inv_255;
+                g *= inv_255;
+                b *= inv_255;
 
                 // Brightness
                 r += grade.brightness;
@@ -352,6 +933,11 @@ fn apply_zoom_blur(
 ) -> RgbaImage {
     let w = src.width();
     let h = src.height();
+    let mut out = RgbaImage::new(w, h);
+    if w == 0 || h == 0 {
+        return out;
+    }
+
     let wi = w as i32;
     let hi = h as i32;
     let cx = center_x * w as f32;
@@ -361,33 +947,49 @@ fn apply_zoom_blur(
     let strength = (amount / 100.0).clamp(0.0, 1.0) * 0.42;
     let n = samples.max(6) as usize;
     let inv_n = 1.0 / n as f32;
+    let step_t = inv_n * strength;
     let src_buf = src.as_raw();
+    let row_bytes = (w as usize) * 4;
 
-    let mut out = RgbaImage::new(w, h);
     out.as_mut()
-        .par_chunks_mut((w as usize) * 4)
+        .par_chunks_mut(row_bytes)
         .enumerate()
         .for_each(|(y, row)| {
             let yf = y as f32;
             let dy = yf - cy;
+            let dy_small = (dy * strength).abs() < 0.35;
+            let row_off = y * row_bytes;
+
             for x in 0..w as usize {
                 let xf = x as f32;
                 let dx = xf - cx;
+                let idx = x * 4;
+
+                if dy_small && (dx * strength).abs() < 0.35 {
+                    let sidx = row_off + idx;
+                    row[idx] = src_buf[sidx];
+                    row[idx + 1] = src_buf[sidx + 1];
+                    row[idx + 2] = src_buf[sidx + 2];
+                    row[idx + 3] = 255;
+                    continue;
+                }
+
+                let step_x = dx * step_t;
+                let step_y = dy * step_t;
                 let mut sr = 0.0f32;
                 let mut sg = 0.0f32;
                 let mut sb = 0.0f32;
 
                 for i in 0..n {
-                    let t = (i as f32) * inv_n * strength;
-                    let sx = xf - dx * t;
-                    let sy = yf - dy * t;
-                    let [r, g, b, _] = sample_bilinear_f32(src_buf, wi, hi, sx, sy);
+                    let fi = i as f32;
+                    let sx = xf - step_x * fi;
+                    let sy = yf - step_y * fi;
+                    let [r, g, b] = sample_bilinear_rgb(src_buf, wi, hi, sx, sy);
                     sr += r;
                     sg += g;
                     sb += b;
                 }
 
-                let idx = x * 4;
                 row[idx] = (sr * inv_n).clamp(0.0, 255.0) as u8;
                 row[idx + 1] = (sg * inv_n).clamp(0.0, 255.0) as u8;
                 row[idx + 2] = (sb * inv_n).clamp(0.0, 255.0) as u8;
@@ -407,12 +1009,18 @@ fn apply_radial_blur(
 ) -> RgbaImage {
     let w = src.width();
     let h = src.height();
+    let mut out = RgbaImage::new(w, h);
+    if w == 0 || h == 0 {
+        return out;
+    }
+
     let wi = w as i32;
     let hi = h as i32;
     let cx = center_x * w as f32;
     let cy = center_y * h as f32;
 
     let total_rad = angle_deg.to_radians();
+    let total_rad_sq = total_rad * total_rad;
     let n = samples.max(6) as usize;
     let inv_n = 1.0 / n as f32;
 
@@ -430,14 +1038,28 @@ fn apply_radial_blur(
         .collect();
 
     let src_buf = src.as_raw();
-    let mut out = RgbaImage::new(w, h);
+    let row_bytes = (w as usize) * 4;
     out.as_mut()
-        .par_chunks_mut((w as usize) * 4)
+        .par_chunks_mut(row_bytes)
         .enumerate()
         .for_each(|(y, row)| {
             let dy = y as f32 - cy;
+            let dy_sq = dy * dy;
+            let row_off = y * row_bytes;
+
             for x in 0..w as usize {
                 let dx = x as f32 - cx;
+                let idx = x * 4;
+
+                if (dx * dx + dy_sq) * total_rad_sq < 0.16 {
+                    let sidx = row_off + idx;
+                    row[idx] = src_buf[sidx];
+                    row[idx + 1] = src_buf[sidx + 1];
+                    row[idx + 2] = src_buf[sidx + 2];
+                    row[idx + 3] = 255;
+                    continue;
+                }
+
                 let mut sr = 0.0f32;
                 let mut sg = 0.0f32;
                 let mut sb = 0.0f32;
@@ -445,13 +1067,12 @@ fn apply_radial_blur(
                 for &(ca, sa) in &angles {
                     let sx = cx + dx * ca - dy * sa;
                     let sy = cy + dx * sa + dy * ca;
-                    let [r, g, b, _] = sample_bilinear_f32(src_buf, wi, hi, sx, sy);
+                    let [r, g, b] = sample_bilinear_rgb(src_buf, wi, hi, sx, sy);
                     sr += r;
                     sg += g;
                     sb += b;
                 }
 
-                let idx = x * 4;
                 row[idx] = (sr * inv_n).clamp(0.0, 255.0) as u8;
                 row[idx + 1] = (sg * inv_n).clamp(0.0, 255.0) as u8;
                 row[idx + 2] = (sb * inv_n).clamp(0.0, 255.0) as u8;
@@ -469,6 +1090,9 @@ fn apply_sharp_mask(
 ) {
     let w = blurred.width();
     let h = blurred.height();
+    if w == 0 || h == 0 {
+        return;
+    }
     let wf = w as f32;
     let hf = h as f32;
     let aspect = wf / hf;
@@ -523,60 +1147,70 @@ fn apply_sharp_mask(
         });
 }
 
-/// Applies the exact Paint.NET thumbnail inset frame:
+/// Applies the exact Paint.NET thumbnail inset frame using pre-cached rim image & border mask:
 /// 1. Outer rim (sharp HUD screenshot / lightly blurred / solid color)
-/// 2. Soft blurred dark rectangular border line right on the inner cutout edge!
-fn apply_inset_frame(
+/// 2. Wide inner black bloom bleeding inward from frame edges
+/// 3. Soft blurred dark rectangular border line right on the inner cutout edge
+fn apply_inset_frame_with_caches(
     canvas: &mut RgbaImage,
-    sharp_base: &RgbaImage,
+    rim_src: Option<&RgbaImage>,
+    border_mask: Option<(&[f32], f32)>,
     frame: &FrameSettings,
+    mx: u32,
+    my: u32,
     scale: f32,
 ) {
     let w = canvas.width();
     let h = canvas.height();
-    let mx = ((frame.margin_x * scale).round() as u32).min(w / 3);
-    let my = ((frame.margin_y * scale).round() as u32).min(h / 3);
-    if mx == 0 && my == 0 {
+    if w == 0 || h == 0 || (mx == 0 && my == 0) {
         return;
     }
 
-    // Step 1: Outer Rim
-    let rim_src = match frame.rim_mode {
-        OuterRimMode::SharpScreenshot => Some(sharp_base.clone()),
-        OuterRimMode::LightlyBlurred => {
-            if frame.rim_blur > 0.1 {
-                Some(gaussian_blur_rgba(sharp_base, (frame.rim_blur * scale).max(0.5)))
-            } else {
-                Some(sharp_base.clone())
-            }
-        }
-        OuterRimMode::SolidColor => None,
-    };
+    let wu = w as usize;
+    let mx_u = mx as usize;
+    let rx_u = (w - mx) as usize;
+    let row_bytes = wu * 4;
 
+    // Step 1: Outer Rim
     let solid = frame.rim_solid_color;
+    let rim_raw = rim_src.map(|s| s.as_raw());
     canvas
         .as_mut()
-        .par_chunks_mut((w as usize) * 4)
+        .par_chunks_mut(row_bytes)
         .enumerate()
         .for_each(|(y, row)| {
             let y_u = y as u32;
             let in_y_rim = y_u < my || y_u >= h - my;
-            for x in 0..w as usize {
-                let x_u = x as u32;
-                if in_y_rim || x_u < mx || x_u >= w - mx {
-                    let idx = x * 4;
-                    if let Some(ref src) = rim_src {
-                        let p = src.get_pixel(x_u, y_u);
-                        row[idx] = p[0];
-                        row[idx + 1] = p[1];
-                        row[idx + 2] = p[2];
-                        row[idx + 3] = 255;
-                    } else {
-                        row[idx] = solid[0];
-                        row[idx + 1] = solid[1];
-                        row[idx + 2] = solid[2];
-                        row[idx + 3] = 255;
-                    }
+            if let Some(src_raw) = rim_raw {
+                let row_off = y * row_bytes;
+                if in_y_rim {
+                    row.copy_from_slice(&src_raw[row_off..row_off + row_bytes]);
+                } else if mx_u > 0 {
+                    let left_bytes = mx_u * 4;
+                    row[..left_bytes].copy_from_slice(&src_raw[row_off..row_off + left_bytes]);
+                    let right_off = rx_u * 4;
+                    row[right_off..row_bytes]
+                        .copy_from_slice(&src_raw[row_off + right_off..row_off + row_bytes]);
+                }
+            } else if in_y_rim {
+                for px in row.chunks_exact_mut(4) {
+                    px[0] = solid[0];
+                    px[1] = solid[1];
+                    px[2] = solid[2];
+                    px[3] = 255;
+                }
+            } else if mx_u > 0 {
+                for px in row[..mx_u * 4].chunks_exact_mut(4) {
+                    px[0] = solid[0];
+                    px[1] = solid[1];
+                    px[2] = solid[2];
+                    px[3] = 255;
+                }
+                for px in row[rx_u * 4..row_bytes].chunks_exact_mut(4) {
+                    px[0] = solid[0];
+                    px[1] = solid[1];
+                    px[2] = solid[2];
+                    px[3] = 255;
                 }
             }
         });
@@ -584,8 +1218,12 @@ fn apply_inset_frame(
     // Step 2: Wide Black Inner Bloom bleeding inward from the frame edges!
     if frame.border_bloom_strength > 0.005 && frame.border_bloom_size > 1.0 {
         let bloom_px = (frame.border_bloom_size * scale).max(2.0);
+        let inv_bloom = 1.0 / bloom_px;
         let strength = frame.border_bloom_strength.clamp(0.0, 1.0);
         let bc = frame.border_color;
+        let bc0 = bc[0] as f32;
+        let bc1 = bc[1] as f32;
+        let bc2 = bc[2] as f32;
         let mx_f = mx as f32;
         let my_f = my as f32;
         let rx_f = (w - mx) as f32;
@@ -593,7 +1231,7 @@ fn apply_inset_frame(
 
         canvas
             .as_mut()
-            .par_chunks_mut((w as usize) * 4)
+            .par_chunks_mut(row_bytes)
             .enumerate()
             .for_each(|(y, row)| {
                 let yf = y as f32 + 0.5;
@@ -601,84 +1239,57 @@ fn apply_inset_frame(
                     return;
                 }
                 let dy = (yf - my_f).min(by_f - yf);
-                for x in (mx as usize)..((w - mx) as usize) {
+                let fy = if dy < bloom_px {
+                    (1.0 - dy * inv_bloom).powf(2.1)
+                } else {
+                    0.0
+                };
+                for x in mx_u..rx_u {
                     let xf = x as f32 + 0.5;
                     let dx = (xf - mx_f).min(rx_f - xf);
-                    // Smooth rounded inner-box distance falloff (combines corners naturally!)
-                    let fx = (1.0 - (dx / bloom_px).clamp(0.0, 1.0)).powf(2.1);
-                    let fy = (1.0 - (dy / bloom_px).clamp(0.0, 1.0)).powf(2.1);
+                    if fy == 0.0 && dx >= bloom_px {
+                        continue;
+                    }
+                    let fx = if dx < bloom_px {
+                        (1.0 - dx * inv_bloom).powf(2.1)
+                    } else {
+                        0.0
+                    };
                     let falloff = (fx + fy - fx * fy).clamp(0.0, 1.0);
                     let a = (falloff * strength).clamp(0.0, 0.96);
                     if a > 0.002 {
                         let idx = x * 4;
                         let inv = 1.0 - a;
-                        row[idx] = (row[idx] as f32 * inv + bc[0] as f32 * a) as u8;
-                        row[idx + 1] = (row[idx + 1] as f32 * inv + bc[1] as f32 * a) as u8;
-                        row[idx + 2] = (row[idx + 2] as f32 * inv + bc[2] as f32 * a) as u8;
+                        row[idx] = (row[idx] as f32 * inv + bc0 * a) as u8;
+                        row[idx + 1] = (row[idx + 1] as f32 * inv + bc1 * a) as u8;
+                        row[idx + 2] = (row[idx + 2] as f32 * inv + bc2 * a) as u8;
                     }
                 }
             });
     }
 
-    // Step 3: Crisp blurred black rectangular frame line right on the cutout edge (matches L2/L3!)
-    if frame.border_opacity > 0.005 && frame.border_thickness > 0.1 {
-        let mut mask = vec![0.0f32; (w as usize) * (h as usize)];
-        let half_t = (frame.border_thickness * scale * 0.5).max(0.75);
-        let left = mx as f32;
-        let right = (w - mx) as f32;
-        let top = my as f32;
-        let bottom = (h - my) as f32;
-
-        mask.par_chunks_mut(w as usize)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let yf = y as f32 + 0.5;
-                let on_h_edge = (yf - top).abs() <= half_t || (yf - bottom).abs() <= half_t;
-                let within_y = yf >= top - half_t && yf <= bottom + half_t;
-                if !within_y {
-                    return;
-                }
-                for x in 0..w as usize {
-                    let xf = x as f32 + 0.5;
-                    if xf < left - half_t || xf > right + half_t {
-                        continue;
-                    }
-                    let on_v_edge =
-                        (xf - left).abs() <= half_t || (xf - right).abs() <= half_t;
-                    if on_h_edge || on_v_edge {
-                        row[x] = 1.0;
-                    }
-                }
-            });
-
-        let blur_r = frame.border_shadow_blur * scale;
-        if blur_r > 0.4 {
-            gaussian_blur_f32_channel(&mut mask, w as usize, h as usize, blur_r);
-        }
-
-        // Normalize peak so blurred border hits full target opacity cleanly
-        let max_v = mask
-            .par_iter()
-            .cloned()
-            .reduce(|| 0.0f32, f32::max)
-            .max(0.001);
+    // Step 3: Crisp blurred black rectangular frame line right on the cutout edge
+    if let Some((mask, max_v)) = border_mask {
         let gain = (1.0 / max_v).min(3.0) * frame.border_opacity.clamp(0.0, 1.0);
         let bc = frame.border_color;
+        let bc0 = bc[0] as f32;
+        let bc1 = bc[1] as f32;
+        let bc2 = bc[2] as f32;
 
         canvas
             .as_mut()
-            .par_chunks_mut((w as usize) * 4)
+            .par_chunks_mut(row_bytes)
             .enumerate()
             .for_each(|(y, row)| {
-                let mrow = &mask[y * (w as usize)..(y + 1) * (w as usize)];
-                for x in 0..w as usize {
+                let mrow = &mask[y * wu..(y + 1) * wu];
+                for x in 0..wu {
                     let a = (mrow[x] * gain).clamp(0.0, 1.0);
                     if a > 0.002 {
                         let idx = x * 4;
                         let inv = 1.0 - a;
-                        row[idx] = (row[idx] as f32 * inv + bc[0] as f32 * a) as u8;
-                        row[idx + 1] = (row[idx + 1] as f32 * inv + bc[1] as f32 * a) as u8;
-                        row[idx + 2] = (row[idx + 2] as f32 * inv + bc[2] as f32 * a) as u8;
+                        row[idx] = (row[idx] as f32 * inv + bc0 * a) as u8;
+                        row[idx + 1] = (row[idx + 1] as f32 * inv + bc1 * a) as u8;
+                        row[idx + 2] = (row[idx + 2] as f32 * inv + bc2 * a) as u8;
                     }
                 }
             });
@@ -692,10 +1303,14 @@ fn composite_overlay(
     ov: &OverlayLayer,
     scale: f32,
 ) -> Option<LayerBounds> {
+    if canvas.width() == 0 || canvas.height() == 0 || src.width() == 0 || src.height() == 0 {
+        return None;
+    }
+
     let cw = canvas.width() as f32;
     let ch = canvas.height() as f32;
-    let sw = src.width().max(1) as f32;
-    let sh = src.height().max(1) as f32;
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
 
     let target_h = ch * ov.scale.clamp(0.03, 3.0);
     let target_w = target_h * (sw / sh);
@@ -788,7 +1403,7 @@ fn composite_overlay(
                 }
                 let u = (h_inv[0] * px + h_inv[1] * py + h_inv[2]) / denom;
                 let v = (h_inv[3] * px + h_inv[4] * py + h_inv[5]) / denom;
-                if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
                 // Soft 1px edge antialiasing
@@ -865,13 +1480,45 @@ fn composite_overlay(
     })
 }
 
-/// Renders a gradient text layer with optional outline, drop shadow, neon glow, and rotation!
-fn composite_text_layer(
-    canvas: &mut RgbaImage,
+fn make_text_cache_key(layer: &TextLayer, scale: f32) -> TextCacheKey {
+    TextCacheKey {
+        text_id: layer.id,
+        text: layer.text.clone(),
+        font_name: layer.font_name.clone(),
+        font_size_bits: f32_bits(layer.font_size),
+        align: align_tag(layer.align),
+        letter_spacing_bits: f32_bits(layer.letter_spacing),
+        line_height_bits: f32_bits(layer.line_height),
+        use_gradient: layer.fill.use_gradient,
+        color_start: layer.fill.color_start,
+        color_mid: layer.fill.color_mid,
+        color_end: layer.fill.color_end,
+        angle_deg_bits: f32_bits(layer.fill.angle_deg),
+        shadow_enabled: layer.shadow_enabled,
+        shadow_color: layer.shadow_color,
+        shadow_offset_x_bits: f32_bits(layer.shadow_offset_x),
+        shadow_offset_y_bits: f32_bits(layer.shadow_offset_y),
+        shadow_blur_bits: f32_bits(layer.shadow_blur),
+        shadow_opacity_bits: f32_bits(layer.shadow_opacity),
+        glow_enabled: layer.glow_enabled,
+        glow_match_text: layer.glow_match_text,
+        glow_color: layer.glow_color,
+        glow_radius_bits: f32_bits(layer.glow_radius),
+        glow_intensity_bits: f32_bits(layer.glow_intensity),
+        outline_enabled: layer.outline_enabled,
+        outline_color: layer.outline_color,
+        outline_width_bits: f32_bits(layer.outline_width),
+        scale_bits: f32_bits(scale),
+    }
+}
+
+/// Rasterizes a text layer (glyphs, glow, shadow, outline, gradient fill) into a reusable premultiplied RGBA sprite.
+/// Independent of `(x, y, rotation_deg, opacity)` so dragging/rotating text never re-rasterizes!
+fn rasterize_text_sprite(
     layer: &TextLayer,
     font: &fontdue::Font,
     scale: f32,
-) -> Option<LayerBounds> {
+) -> Option<CachedTextSprite> {
     let px_size = (layer.font_size * scale).max(6.0);
     let letter_sp = layer.letter_spacing * scale;
 
@@ -986,8 +1633,7 @@ fn composite_text_layer(
     };
 
     let pad = (outline_r.ceil()
-        + (shadow_r * 2.5 + shadow_ox.abs().max(shadow_oy.abs()))
-            .max(glow_r * 2.8)
+        + (shadow_r * 2.5 + shadow_ox.abs().max(shadow_oy.abs())).max(glow_r * 2.8)
         + 6.0)
         .ceil() as usize;
 
@@ -1024,7 +1670,7 @@ fn composite_text_layer(
         None
     };
 
-    // 3. Build gradient-colored text layer (premultiplied or straight RGBA in f32 [0..1])
+    // 3. Build gradient-colored text layer (premultiplied f32: rgb in [0..255*a], a in [0..1])
     let angle = layer.fill.angle_deg.to_radians();
     let dir_x = angle.cos();
     let dir_y = angle.sin();
@@ -1045,7 +1691,6 @@ fn composite_text_layer(
     }
     let g_span = (g_max - g_min).max(1.0);
 
-    // Output local RGBA buffer (valid premultiplied f32: rgb in [0..255*a], a in [0..1])
     let mut out_rgba = vec![0.0f32; buf_w * buf_h * 4];
 
     // 3A. Soft Colored Outer Glow FIRST (matches Paint.NET L3: blurred duplicate of gradient text!)
@@ -1076,10 +1721,12 @@ fn composite_text_layer(
                 ga[i] = a;
             }
         }
-        gaussian_blur_f32_channel(&mut gr, buf_w, buf_h, glow_r);
-        gaussian_blur_f32_channel(&mut gg, buf_w, buf_h, glow_r);
-        gaussian_blur_f32_channel(&mut gb, buf_w, buf_h, glow_r);
-        gaussian_blur_f32_channel(&mut ga, buf_w, buf_h, glow_r);
+
+        // Blur all 4 glow channels in parallel (each channel runs sequentially to avoid nested Rayon contention)
+        let mut glow_channels = [&mut gr, &mut gg, &mut gb, &mut ga];
+        glow_channels.par_iter_mut().for_each(|ch| {
+            gaussian_blur_f32_channel_inner(ch, buf_w, buf_h, glow_r, false);
+        });
 
         // Clean Paint.NET normal-alpha compositing (never overexposes RGB > 255*alpha!)
         let op = layer.glow_intensity.clamp(0.0, 1.5);
@@ -1088,7 +1735,6 @@ fn composite_text_layer(
             if base_a <= 0.0005 {
                 continue;
             }
-            // Recover true unpremultiplied color of the blurred text so color stays pure & soft
             let sr = (gr[i] / base_a).clamp(0.0, 255.0);
             let sg = (gg[i] / base_a).clamp(0.0, 255.0);
             let sb = (gb[i] / base_a).clamp(0.0, 255.0);
@@ -1159,95 +1805,154 @@ fn composite_text_layer(
         }
     }
 
-    // 4. Composite onto main canvas (with optional rotation around anchor!)
+    Some(CachedTextSprite {
+        buf_w,
+        buf_h,
+        ink_w,
+        ink_h,
+        pad,
+        out_rgba,
+    })
+}
+
+/// Composites a pre-rasterized text sprite onto `canvas` with position, opacity, and optional rotation.
+fn composite_text_sprite(
+    canvas: &mut RgbaImage,
+    layer: &TextLayer,
+    sprite: &CachedTextSprite,
+) -> LayerBounds {
     let cw = canvas.width() as f32;
     let ch = canvas.height() as f32;
+    let cw_u = canvas.width() as usize;
+    let cw_i = canvas.width() as i32;
+    let ch_i = canvas.height() as i32;
     let anchor_x = layer.x * cw;
     let anchor_y = layer.y * ch;
     let opacity = layer.opacity.clamp(0.0, 1.0);
 
     // Anchor point in local `out_rgba` coords:
     let local_ax = match layer.align {
-        TextAlign::Left => pad as f32,
-        TextAlign::Center => pad as f32 + ink_w as f32 * 0.5,
-        TextAlign::Right => pad as f32 + ink_w as f32,
+        TextAlign::Left => sprite.pad as f32,
+        TextAlign::Center => sprite.pad as f32 + sprite.ink_w as f32 * 0.5,
+        TextAlign::Right => sprite.pad as f32 + sprite.ink_w as f32,
     };
-    let local_ay = pad as f32 + ink_h as f32 * 0.5;
+    let local_ay = sprite.pad as f32 + sprite.ink_h as f32 * 0.5;
 
-    if layer.rotation_deg.abs() < 0.05 {
-        let start_x = (anchor_x - local_ax).round() as i32;
-        let start_y = (anchor_y - local_ay).round() as i32;
+    if opacity > 0.001 && cw_u > 0 && ch_i > 0 {
+        if layer.rotation_deg.abs() < 0.05 {
+            let start_x = (anchor_x - local_ax).round() as i32;
+            let start_y = (anchor_y - local_ay).round() as i32;
 
-        for ly in 0..buf_h {
-            let cy = start_y + ly as i32;
-            if cy < 0 || cy >= canvas.height() as i32 {
-                continue;
+            let ly_start = (-start_y).max(0) as usize;
+            let ly_end = (ch_i - start_y).clamp(0, sprite.buf_h as i32) as usize;
+            let lx_start = (-start_x).max(0) as usize;
+            let lx_end = (cw_i - start_x).clamp(0, sprite.buf_w as i32) as usize;
+
+            if ly_start < ly_end && lx_start < lx_end {
+                let dst_y0 = (start_y + ly_start as i32) as usize;
+                let dst_y1 = (start_y + ly_end as i32) as usize;
+                let dst_slice = &mut canvas.as_mut()[dst_y0 * cw_u * 4..dst_y1 * cw_u * 4];
+                let out_rgba = &sprite.out_rgba;
+                let buf_w = sprite.buf_w;
+
+                dst_slice
+                    .par_chunks_mut(cw_u * 4)
+                    .enumerate()
+                    .for_each(|(dy, dst_row)| {
+                        let ly = ly_start + dy;
+                        let src_row_off = ly * buf_w;
+                        for lx in lx_start..lx_end {
+                            let idx = (src_row_off + lx) * 4;
+                            let a = out_rgba[idx + 3] * opacity;
+                            if a <= 0.001 {
+                                continue;
+                            }
+                            let inv = 1.0 - a;
+                            let cx = (start_x + lx as i32) as usize;
+                            let didx = cx * 4;
+                            dst_row[didx] = (out_rgba[idx] * opacity + dst_row[didx] as f32 * inv)
+                                .clamp(0.0, 255.0) as u8;
+                            dst_row[didx + 1] =
+                                (out_rgba[idx + 1] * opacity + dst_row[didx + 1] as f32 * inv)
+                                    .clamp(0.0, 255.0) as u8;
+                            dst_row[didx + 2] =
+                                (out_rgba[idx + 2] * opacity + dst_row[didx + 2] as f32 * inv)
+                                    .clamp(0.0, 255.0) as u8;
+                        }
+                    });
             }
-            for lx in 0..buf_w {
-                let cx = start_x + lx as i32;
-                if cx < 0 || cx >= canvas.width() as i32 {
-                    continue;
-                }
-                let idx = (ly * buf_w + lx) * 4;
-                let a = out_rgba[idx + 3] * opacity;
-                if a <= 0.001 {
-                    continue;
-                }
-                let inv = 1.0 - a;
-                let dst = canvas.get_pixel_mut(cx as u32, cy as u32);
-                dst[0] = (out_rgba[idx] * opacity + dst[0] as f32 * inv).clamp(0.0, 255.0) as u8;
-                dst[1] =
-                    (out_rgba[idx + 1] * opacity + dst[1] as f32 * inv).clamp(0.0, 255.0) as u8;
-                dst[2] =
-                    (out_rgba[idx + 2] * opacity + dst[2] as f32 * inv).clamp(0.0, 255.0) as u8;
-            }
-        }
-    } else {
-        let rad = layer.rotation_deg.to_radians();
-        let (cr, sr) = (rad.cos(), rad.sin());
-        let diag = ((buf_w as f32).hypot(buf_h as f32) * 0.5).ceil() as i32 + 2;
-        let bx0 = ((anchor_x.floor() as i32) - diag).max(0);
-        let by0 = ((anchor_y.floor() as i32) - diag).max(0);
-        let bx1 = ((anchor_x.ceil() as i32) + diag).min(canvas.width() as i32);
-        let by1 = ((anchor_y.ceil() as i32) + diag).min(canvas.height() as i32);
+        } else if sprite.buf_w >= 2 && sprite.buf_h >= 2 {
+            let rad = layer.rotation_deg.to_radians();
+            let (cr, sr) = (rad.cos(), rad.sin());
+            let max_dx = local_ax.max(sprite.buf_w as f32 - local_ax);
+            let max_dy = local_ay.max(sprite.buf_h as f32 - local_ay);
+            let diag = max_dx.hypot(max_dy).ceil() as i32 + 2;
+            let bx0 = ((anchor_x.floor() as i32) - diag).max(0);
+            let by0 = ((anchor_y.floor() as i32) - diag).max(0);
+            let bx1 = ((anchor_x.ceil() as i32) + diag).min(cw_i);
+            let by1 = ((anchor_y.ceil() as i32) + diag).min(ch_i);
 
-        for cy in by0..by1 {
-            let dy = cy as f32 - anchor_y;
-            for cx in bx0..bx1 {
-                let dx = cx as f32 - anchor_x;
-                let lx = dx * cr + dy * sr + local_ax;
-                let ly = -dx * sr + dy * cr + local_ay;
-                if lx < 0.0 || ly < 0.0 || lx >= (buf_w - 1) as f32 || ly >= (buf_h - 1) as f32 {
-                    continue;
-                }
-                let [r, g, b, a0] = sample_bilinear_premul(&out_rgba, buf_w, buf_h, lx, ly);
-                let a = a0 * opacity;
-                if a <= 0.001 {
-                    continue;
-                }
-                let inv = 1.0 - a;
-                let dst = canvas.get_pixel_mut(cx as u32, cy as u32);
-                dst[0] = (r * opacity + dst[0] as f32 * inv).clamp(0.0, 255.0) as u8;
-                dst[1] = (g * opacity + dst[1] as f32 * inv).clamp(0.0, 255.0) as u8;
-                dst[2] = (b * opacity + dst[2] as f32 * inv).clamp(0.0, 255.0) as u8;
+            if bx1 > bx0 && by1 > by0 {
+                let max_lx = (sprite.buf_w - 1) as f32;
+                let max_ly = (sprite.buf_h - 1) as f32;
+                let out_rgba = &sprite.out_rgba;
+                let buf_w = sprite.buf_w;
+                let buf_h = sprite.buf_h;
+                let dst_slice =
+                    &mut canvas.as_mut()[(by0 as usize) * cw_u * 4..(by1 as usize) * cw_u * 4];
+
+                dst_slice
+                    .par_chunks_mut(cw_u * 4)
+                    .enumerate()
+                    .for_each(|(row_i, dst_row)| {
+                        let cy = by0 + row_i as i32;
+                        let dy = cy as f32 - anchor_y;
+                        for cx in bx0..bx1 {
+                            let dx = cx as f32 - anchor_x;
+                            let lx = dx * cr + dy * sr + local_ax;
+                            let ly = -dx * sr + dy * cr + local_ay;
+                            if lx < 0.0 || ly < 0.0 || lx >= max_lx || ly >= max_ly {
+                                continue;
+                            }
+                            let [r, g, b, a0] =
+                                sample_bilinear_premul(out_rgba, buf_w, buf_h, lx, ly);
+                            let a = a0 * opacity;
+                            if a <= 0.001 {
+                                continue;
+                            }
+                            let inv = 1.0 - a;
+                            let didx = (cx as usize) * 4;
+                            dst_row[didx] =
+                                (r * opacity + dst_row[didx] as f32 * inv).clamp(0.0, 255.0) as u8;
+                            dst_row[didx + 1] =
+                                (g * opacity + dst_row[didx + 1] as f32 * inv).clamp(0.0, 255.0)
+                                    as u8;
+                            dst_row[didx + 2] =
+                                (b * opacity + dst_row[didx + 2] as f32 * inv).clamp(0.0, 255.0)
+                                    as u8;
+                        }
+                    });
             }
         }
     }
 
-    let ink_left = anchor_x - (local_ax - pad as f32);
-    let ink_top = anchor_y - ink_h as f32 * 0.5;
-    Some(LayerBounds {
+    let ink_left = anchor_x - (local_ax - sprite.pad as f32);
+    let ink_top = anchor_y - sprite.ink_h as f32 * 0.5;
+    LayerBounds {
         id: layer.id,
         is_text: true,
         min_x: (ink_left / cw).clamp(0.0, 1.0),
         min_y: (ink_top / ch).clamp(0.0, 1.0),
-        max_x: ((ink_left + ink_w as f32) / cw).clamp(0.0, 1.0),
-        max_y: ((ink_top + ink_h as f32) / ch).clamp(0.0, 1.0),
-    })
+        max_x: ((ink_left + sprite.ink_w as f32) / cw).clamp(0.0, 1.0),
+        max_y: ((ink_top + sprite.ink_h as f32) / ch).clamp(0.0, 1.0),
+    }
 }
 
 /// Fast circular morphological dilation for crisp rounded text strokes/outlines.
 fn dilate_circle(src: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
     let ri = radius.ceil() as i32;
     let mut offsets = Vec::new();
     let r_sq = (radius + 0.5) * (radius + 0.5);
@@ -1265,7 +1970,7 @@ fn dilate_circle(src: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let yi = y as i32;
-        for x in 0..w {
+        for (x, cell) in row.iter_mut().enumerate() {
             let xi = x as i32;
             let mut best = 0.0f32;
             for &(dx, dy, wt) in &offsets {
@@ -1281,7 +1986,7 @@ fn dilate_circle(src: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
                     }
                 }
             }
-            row[x] = best;
+            *cell = best;
         }
     });
     out
@@ -1298,10 +2003,10 @@ fn shift_channel(src: &[f32], w: usize, h: usize, ox: f32, oy: f32) -> Vec<f32> 
         }
         let srow = &src[(sy as usize) * w..(sy as usize + 1) * w];
         let drow = &mut out[y * w..(y + 1) * w];
-        for x in 0..w {
+        for (x, cell) in drow.iter_mut().enumerate() {
             let sx = x as i32 - ix;
             if sx >= 0 && sx < w as i32 {
-                drow[x] = srow[sx as usize];
+                *cell = srow[sx as usize];
             }
         }
     }
@@ -1312,51 +2017,86 @@ fn shift_channel(src: &[f32], w: usize, h: usize, ox: f32, oy: f32) -> Vec<f32> 
 pub fn gaussian_blur_rgba(src: &RgbaImage, sigma: f32) -> RgbaImage {
     let w = src.width() as usize;
     let h = src.height() as usize;
+    if w == 0 || h == 0 || sigma < 0.3 {
+        return src.clone();
+    }
+
     let n = w * h;
     let raw = src.as_raw();
 
     let mut r = vec![0.0f32; n];
     let mut g = vec![0.0f32; n];
     let mut b = vec![0.0f32; n];
-    for i in 0..n {
-        let idx = i * 4;
-        r[i] = raw[idx] as f32;
-        g[i] = raw[idx + 1] as f32;
-        b[i] = raw[idx + 2] as f32;
-    }
 
-    // Blur R, G, B in parallel!
+    // Parallel RGBA -> planar unpack
+    r.par_chunks_mut(w)
+        .zip(g.par_chunks_mut(w))
+        .zip(b.par_chunks_mut(w))
+        .zip(raw.par_chunks_exact(w * 4))
+        .for_each(|(((rr, gg), bb), src_row)| {
+            for x in 0..w {
+                let idx = x * 4;
+                rr[x] = src_row[idx] as f32;
+                gg[x] = src_row[idx + 1] as f32;
+                bb[x] = src_row[idx + 2] as f32;
+            }
+        });
+
+    // Blur R, G, B in parallel (each channel runs sequentially to avoid nested Rayon contention)
     let mut channels = [&mut r, &mut g, &mut b];
     channels.par_iter_mut().for_each(|ch| {
-        gaussian_blur_f32_channel(ch, w, h, sigma);
+        gaussian_blur_f32_channel_inner(ch, w, h, sigma, false);
     });
 
+    // Parallel planar -> RGBA pack
     let mut out = RgbaImage::new(src.width(), src.height());
-    let dst = out.as_mut();
-    for i in 0..n {
-        let idx = i * 4;
-        dst[idx] = r[i].clamp(0.0, 255.0) as u8;
-        dst[idx + 1] = g[i].clamp(0.0, 255.0) as u8;
-        dst[idx + 2] = b[i].clamp(0.0, 255.0) as u8;
-        dst[idx + 3] = raw[idx + 3];
-    }
+    out.as_mut()
+        .par_chunks_mut(w * 4)
+        .zip(raw.par_chunks_exact(w * 4))
+        .zip(r.par_chunks_exact(w))
+        .zip(g.par_chunks_exact(w))
+        .zip(b.par_chunks_exact(w))
+        .for_each(|((((dst_row, src_row), rr), gg), bb)| {
+            for x in 0..w {
+                let idx = x * 4;
+                dst_row[idx] = rr[x].clamp(0.0, 255.0) as u8;
+                dst_row[idx + 1] = gg[x].clamp(0.0, 255.0) as u8;
+                dst_row[idx + 2] = bb[x].clamp(0.0, 255.0) as u8;
+                dst_row[idx + 3] = src_row[idx + 3];
+            }
+        });
     out
 }
 
 /// 3-pass sliding-window box blur on a single f32 channel (O(W*H) regardless of sigma).
 fn gaussian_blur_f32_channel(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+    gaussian_blur_f32_channel_inner(buf, w, h, sigma, true);
+}
+
+fn gaussian_blur_f32_channel_inner(
+    buf: &mut [f32],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    parallel_rows: bool,
+) {
     if w == 0 || h == 0 || sigma < 0.3 {
         return;
     }
     let boxes = boxes_for_gauss(sigma, 3);
     let mut tmp = vec![0.0f32; w * h];
+    let mut acc = vec![0.0f32; w];
     for &b in &boxes {
         let r = ((b - 1) / 2) as usize;
         if r == 0 {
             continue;
         }
-        box_blur_h(buf, &mut tmp, w, h, r);
-        box_blur_v(&tmp, buf, w, h, r);
+        if parallel_rows {
+            box_blur_h(buf, &mut tmp, w, h, r);
+        } else {
+            box_blur_h_seq(buf, &mut tmp, w, h, r);
+        }
+        box_blur_v(&tmp, buf, w, h, r, &mut acc);
     }
 }
 
@@ -1377,15 +2117,33 @@ fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<u32> {
     (0..n).map(|i| if i < m { wl } else { wu }).collect()
 }
 
-fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
-    let iarr = 1.0 / (r + r + 1) as f32;
-    let wi = w as isize;
-    let ri = r as isize;
-    for y in 0..h {
-        let srow = &src[y * w..(y + 1) * w];
-        let drow = &mut dst[y * w..(y + 1) * w];
-        let fv = srow[0];
-        let mut val = (r as f32 + 1.0) * fv;
+#[inline(always)]
+fn box_blur_h_row(srow: &[f32], drow: &mut [f32], w: usize, r: usize, r_plus_1: f32, iarr: f32) {
+    let fv = srow[0];
+    if w > 2 * r {
+        let lv = srow[w - 1];
+        let mut val = r_plus_1 * fv;
+        for &v in &srow[1..=r] {
+            val += v;
+        }
+        drow[0] = val * iarr;
+
+        for x in 1..=r {
+            val += srow[x + r] - fv;
+            drow[x] = val * iarr;
+        }
+        for x in (r + 1)..(w - r) {
+            val += srow[x + r] - srow[x - r - 1];
+            drow[x] = val * iarr;
+        }
+        for x in (w - r)..w {
+            val += lv - srow[x - r - 1];
+            drow[x] = val * iarr;
+        }
+    } else {
+        let wi = w as isize;
+        let ri = r as isize;
+        let mut val = r_plus_1 * fv;
         for j in 1..=r {
             val += srow[j.min(w - 1)];
         }
@@ -1399,45 +2157,176 @@ fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
     }
 }
 
-fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+/// Sequential row-wise horizontal box blur (used when outer channels are already parallelized).
+fn box_blur_h_seq(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    if w == 1 || r == 0 {
+        dst[..w * h].copy_from_slice(&src[..w * h]);
+        return;
+    }
     let iarr = 1.0 / (r + r + 1) as f32;
+    let r_plus_1 = r as f32 + 1.0;
+    for y in 0..h {
+        let off = y * w;
+        box_blur_h_row(&src[off..off + w], &mut dst[off..off + w], w, r, r_plus_1, iarr);
+    }
+}
+
+/// Parallel row-wise horizontal sliding-window box blur.
+fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    if w == 1 || r == 0 {
+        dst[..w * h].copy_from_slice(&src[..w * h]);
+        return;
+    }
+
+    let iarr = 1.0 / (r + r + 1) as f32;
+    let r_plus_1 = r as f32 + 1.0;
+
+    dst[..w * h]
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, drow)| {
+            let srow = &src[y * w..(y + 1) * w];
+            box_blur_h_row(srow, drow, w, r, r_plus_1, iarr);
+        });
+}
+
+/// Cache-friendly ROW-MAJOR vertical sliding-window box blur (100% sequential L1 access, AVX2 auto-vectorizable).
+fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, acc: &mut [f32]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    if h == 1 || r == 0 {
+        dst[..w * h].copy_from_slice(&src[..w * h]);
+        return;
+    }
+
+    let iarr = 1.0 / (r + r + 1) as f32;
+    let r_plus_1 = r as f32 + 1.0;
+
+    let first_row = &src[..w];
+    let acc = &mut acc[..w];
+    for (a, &fv) in acc.iter_mut().zip(first_row.iter()) {
+        *a = fv * r_plus_1;
+    }
+    for j in 1..=r {
+        let row_y = j.min(h - 1);
+        let srow = &src[row_y * w..][..w];
+        for (a, &v) in acc.iter_mut().zip(srow.iter()) {
+            *a += v;
+        }
+    }
+
+    // Write y = 0
+    {
+        let drow = &mut dst[..w];
+        for (d, &a) in drow.iter_mut().zip(acc.iter()) {
+            *d = a * iarr;
+        }
+    }
+
+    // Sweep y = 1..h sequentially in row-major order
     let hi = h as isize;
     let ri = r as isize;
-    for x in 0..w {
-        let fv = src[x];
-        let mut val = (r as f32 + 1.0) * fv;
-        for j in 1..=r {
-            val += src[j.min(h - 1) * w + x];
-        }
-        dst[x] = val * iarr;
-        for y in 1..h {
-            let add_y = (y as isize + ri).clamp(0, hi - 1) as usize;
-            let sub_y = (y as isize - ri - 1).clamp(0, hi - 1) as usize;
-            val += src[add_y * w + x] - src[sub_y * w + x];
-            dst[y * w + x] = val * iarr;
+    for y in 1..h {
+        let add_y = (y as isize + ri).clamp(0, hi - 1) as usize;
+        let sub_y = (y as isize - ri - 1).clamp(0, hi - 1) as usize;
+        let add_row = &src[add_y * w..][..w];
+        let sub_row = &src[sub_y * w..][..w];
+        let drow = &mut dst[y * w..][..w];
+        for (((a, d), &add), &sub) in acc
+            .iter_mut()
+            .zip(drow.iter_mut())
+            .zip(add_row.iter())
+            .zip(sub_row.iter())
+        {
+            let v = *a + add - sub;
+            *a = v;
+            *d = v * iarr;
         }
     }
 }
 
-#[inline]
-fn sample_bilinear_f32(buf: &[u8], w: i32, h: i32, x: f32, y: f32) -> [f32; 4] {
-    let x = x.clamp(0.0, (w - 1) as f32);
-    let y = y.clamp(0.0, (h - 1) as f32);
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
+/// Fast bilinear RGB sampler for opaque RGBA buffers (skips alpha interpolation).
+#[inline(always)]
+fn sample_bilinear_rgb(buf: &[u8], w: i32, h: i32, x: f32, y: f32) -> [f32; 3] {
+    if w <= 0 || h <= 0 {
+        return [0.0; 3];
+    }
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let x = x.max(0.0).min(max_x);
+    let y = y.max(0.0).min(max_y);
+    let x0 = x as i32;
+    let y0 = y as i32;
     let x1 = (x0 + 1).min(w - 1);
     let y1 = (y0 + 1).min(h - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
 
-    let i00 = ((y0 * w + x0) as usize) * 4;
-    let i10 = ((y0 * w + x1) as usize) * 4;
-    let i01 = ((y1 * w + x0) as usize) * 4;
-    let i11 = ((y1 * w + x1) as usize) * 4;
+    let row0 = (y0 * w) as usize;
+    let row1 = (y1 * w) as usize;
+    let i00 = (row0 + x0 as usize) * 4;
+    let i10 = (row0 + x1 as usize) * 4;
+    let i01 = (row1 + x0 as usize) * 4;
+    let i11 = (row1 + x1 as usize) * 4;
 
-    let w00 = (1.0 - fx) * (1.0 - fy);
-    let w10 = fx * (1.0 - fy);
-    let w01 = (1.0 - fx) * fy;
+    let fx1 = 1.0 - fx;
+    let fy1 = 1.0 - fy;
+    let w00 = fx1 * fy1;
+    let w10 = fx * fy1;
+    let w01 = fx1 * fy;
+    let w11 = fx * fy;
+
+    [
+        buf[i00] as f32 * w00
+            + buf[i10] as f32 * w10
+            + buf[i01] as f32 * w01
+            + buf[i11] as f32 * w11,
+        buf[i00 + 1] as f32 * w00
+            + buf[i10 + 1] as f32 * w10
+            + buf[i01 + 1] as f32 * w01
+            + buf[i11 + 1] as f32 * w11,
+        buf[i00 + 2] as f32 * w00
+            + buf[i10 + 2] as f32 * w10
+            + buf[i01 + 2] as f32 * w01
+            + buf[i11 + 2] as f32 * w11,
+    ]
+}
+
+#[inline]
+fn sample_bilinear_f32(buf: &[u8], w: i32, h: i32, x: f32, y: f32) -> [f32; 4] {
+    if w <= 0 || h <= 0 {
+        return [0.0; 4];
+    }
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let x = x.max(0.0).min(max_x);
+    let y = y.max(0.0).min(max_y);
+    let x0 = x as i32;
+    let y0 = y as i32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+
+    let row0 = (y0 * w) as usize;
+    let row1 = (y1 * w) as usize;
+    let i00 = (row0 + x0 as usize) * 4;
+    let i10 = (row0 + x1 as usize) * 4;
+    let i01 = (row1 + x0 as usize) * 4;
+    let i11 = (row1 + x1 as usize) * 4;
+
+    let fx1 = 1.0 - fx;
+    let fy1 = 1.0 - fy;
+    let w00 = fx1 * fy1;
+    let w10 = fx * fy1;
+    let w01 = fx1 * fy;
     let w11 = fx * fy;
 
     [
@@ -1462,20 +2351,34 @@ fn sample_bilinear_f32(buf: &[u8], w: i32, h: i32, x: f32, y: f32) -> [f32; 4] {
 
 #[inline]
 fn sample_bilinear_premul(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
-    let x0 = (x.floor() as usize).min(w - 1);
-    let y0 = (y.floor() as usize).min(h - 1);
+    if w == 0 || h == 0 {
+        return [0.0; 4];
+    }
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let x = x.max(0.0).min(max_x);
+    let y = y.max(0.0).min(max_y);
+    let x0 = (x as usize).min(w - 1);
+    let y0 = (y as usize).min(h - 1);
     let x1 = (x0 + 1).min(w - 1);
     let y1 = (y0 + 1).min(h - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let i00 = (y0 * w + x0) * 4;
-    let i10 = (y0 * w + x1) * 4;
-    let i01 = (y1 * w + x0) * 4;
-    let i11 = (y1 * w + x1) * 4;
-    let w00 = (1.0 - fx) * (1.0 - fy);
-    let w10 = fx * (1.0 - fy);
-    let w01 = (1.0 - fx) * fy;
+
+    let row0 = y0 * w;
+    let row1 = y1 * w;
+    let i00 = (row0 + x0) * 4;
+    let i10 = (row0 + x1) * 4;
+    let i01 = (row1 + x0) * 4;
+    let i11 = (row1 + x1) * 4;
+
+    let fx1 = 1.0 - fx;
+    let fy1 = 1.0 - fy;
+    let w00 = fx1 * fy1;
+    let w10 = fx * fy1;
+    let w01 = fx1 * fy;
     let w11 = fx * fy;
+
     [
         buf[i00] * w00 + buf[i10] * w10 + buf[i01] * w01 + buf[i11] * w11,
         buf[i00 + 1] * w00 + buf[i10 + 1] * w10 + buf[i01 + 1] * w01 + buf[i11 + 1] * w11,
@@ -1533,10 +2436,200 @@ fn quad_to_unit_homography(q: [(f32, f32); 4]) -> Option<[f32; 9]> {
         b * g - a * h,
         a * e - b * d,
     ];
-    let _ = PI;
     Some(inv)
 }
 
-/// Suppress unused import warning on Rgba
-#[allow(dead_code)]
-fn _keep_rgba(_: Rgba<u8>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::FontLibrary;
+    use crate::model::{
+        apply_style_preset, GradientCategory, OuterRimMode, ThumbnailProject, GRADIENT_PRESETS,
+    };
+    use std::time::Instant;
+
+    fn make_synthetic_bg(w: u32, h: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / w.max(1)) as u8;
+                let g = ((y * 255) / h.max(1)) as u8;
+                let b = (((x ^ y) * 3) & 255) as u8;
+                img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn test_all_72_gradients_and_presets() {
+        assert_eq!(GRADIENT_PRESETS.len(), 72, "Expected 72 curated gradients");
+        for cat in GradientCategory::ALL {
+            let count = GRADIENT_PRESETS.iter().filter(|g| g.category == *cat).count();
+            assert_eq!(count, 9, "Category {:?} should have 9 presets", cat);
+        }
+
+        let mut fonts = FontLibrary::scan_system();
+        let bg = make_synthetic_bg(1280, 720);
+        let mut engine = RenderEngine::new();
+        let mut proj = ThumbnailProject::new_default(fonts.default_font_name.clone());
+
+        // Test every preset key
+        let keys = [
+            "pink_blue",
+            "cyan_purple",
+            "pastel_pink",
+            "neon_tri",
+            "diag_cyan_pink",
+            "indigo_mint",
+            "purple_cyan",
+            "chrome_right",
+            "sunset_fire",
+            "emerald_ice",
+        ];
+        for key in keys {
+            apply_style_preset(&mut proj, key);
+            let (out, bounds) = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 533, 300, true, true);
+            assert_eq!(out.dimensions(), (533, 300));
+            assert!(!bounds.is_empty());
+        }
+
+        // Test all 72 gradients including 3-stop mid interpolation
+        for (idx, preset) in GRADIENT_PRESETS.iter().enumerate() {
+            proj.texts[0].fill.color_start = preset.start;
+            proj.texts[0].fill.color_mid = preset.mid;
+            proj.texts[0].fill.color_end = preset.end;
+            proj.texts[0].fill.angle_deg = preset.angle_deg;
+            let s0 = proj.texts[0].fill.sample(0.0);
+            let s5 = proj.texts[0].fill.sample(0.5);
+            let s1 = proj.texts[0].fill.sample(1.0);
+            assert_eq!(s0, preset.start, "Preset {} start mismatch", idx);
+            assert_eq!(s1, preset.end, "Preset {} end mismatch", idx);
+            if let Some(m) = preset.mid {
+                assert_eq!(s5, m, "Preset {} mid mismatch", idx);
+            }
+        }
+    }
+
+    #[test]
+    fn test_edge_cases_no_panic() {
+        let mut fonts = FontLibrary::scan_system();
+        let bg = make_synthetic_bg(640, 360);
+        let mut engine = RenderEngine::new();
+        let mut proj = ThumbnailProject::new_default(fonts.default_font_name.clone());
+
+        // Empty text
+        proj.texts[0].text.clear();
+        proj.texts[1].text.clear();
+        let (out, _) = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 320, 180, true, true);
+        assert_eq!(out.dimensions(), (320, 180));
+
+        // Max blur sliders + Outline + Glow + Shadow + SolidColor rim + rotated text
+        proj.texts[0].text = "EXTREME".to_string();
+        proj.texts[0].outline_enabled = true;
+        proj.texts[0].outline_width = 18.0;
+        proj.texts[0].glow_enabled = true;
+        proj.texts[0].glow_radius = 40.0;
+        proj.texts[0].glow_intensity = 1.5;
+        proj.texts[0].glow_match_text = false;
+        proj.texts[0].rotation_deg = 22.5;
+        proj.blur.zoom_blur = 100.0;
+        proj.blur.radial_blur_deg = 30.0;
+        proj.blur.gaussian_blur = 30.0;
+        proj.frame.rim_mode = OuterRimMode::SolidColor;
+        proj.frame.border_shadow_blur = 30.0;
+        let (out2, bounds2) = engine.render_ex(&proj, Some(&bg), 2, &mut fonts, 640, 360, true, false);
+        assert_eq!(out2.dimensions(), (640, 360));
+        assert!(!bounds2.is_empty());
+
+        // No background (placeholder mode)
+        let (out3, _) = engine.render_ex(&proj, None, 0, &mut fonts, 320, 180, true, true);
+        assert_eq!(out3.dimensions(), (320, 180));
+    }
+
+    #[test]
+    fn bench_blur_sliders_and_caching() {
+        let mut fonts = FontLibrary::scan_system();
+        let bg = make_synthetic_bg(1920, 1080);
+        let mut engine = RenderEngine::new();
+        let mut proj = ThumbnailProject::new_default(fonts.default_font_name.clone());
+        proj.texts[0].text = "INSANE".to_string();
+        proj.texts[1].text = "CONFIG".to_string();
+        proj.texts[1].visible = true;
+        proj.blur.zoom_blur = 35.0;
+        proj.blur.radial_blur_deg = 4.0;
+        proj.blur.gaussian_blur = 5.0;
+        proj.frame.enabled = true;
+
+        // 1. Cold full preview (960x540, HQ)
+        let t0 = Instant::now();
+        let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 960, 540, true, false);
+        let cold_hq_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Warm interactive prime (533x300)
+        let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 533, 300, true, true);
+
+        // 3. Gaussian Blur slider drag (20 steps, interactive 533x300)
+        let t1 = Instant::now();
+        for i in 0..20 {
+            proj.blur.gaussian_blur = 1.0 + i as f32 * 0.8;
+            let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 533, 300, true, true);
+        }
+        let gauss_drag_avg_ms = t1.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        // 4. Zoom Blur slider drag (20 steps, interactive 533x300)
+        let t2 = Instant::now();
+        for i in 0..20 {
+            proj.blur.zoom_blur = 5.0 + i as f32 * 3.0;
+            let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 533, 300, true, true);
+        }
+        let zoom_drag_avg_ms = t2.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        // 5. Radial Blur slider drag (20 steps, interactive 533x300)
+        let t3 = Instant::now();
+        for i in 0..20 {
+            proj.blur.radial_blur_deg = 1.0 + i as f32 * 0.6;
+            let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 533, 300, true, true);
+        }
+        let radial_drag_avg_ms = t3.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        // 6. Border Size slider drag (20 steps, interactive 533x300)
+        let t4 = Instant::now();
+        for i in 0..20 {
+            proj.frame.margin_x = 12.0 + i as f32 * 2.0;
+            proj.frame.margin_y = 12.0 + i as f32 * 2.0;
+            let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 533, 300, true, true);
+        }
+        let border_drag_avg_ms = t4.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        // 7. Text Position Dragging (30 steps at FULL 960x540!)
+        let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 960, 540, true, false);
+        let t5 = Instant::now();
+        for i in 0..30 {
+            proj.texts[0].x = 0.35 + i as f32 * 0.01;
+            proj.texts[0].y = 0.45 + (i % 5) as f32 * 0.01;
+            let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 960, 540, true, false);
+        }
+        let text_drag_hq_avg_ms = t5.elapsed().as_secs_f64() * 1000.0 / 30.0;
+
+        // 8. Full 1280x720 HQ export (no cache)
+        let t6 = Instant::now();
+        let _ = engine.render_ex(&proj, Some(&bg), 1, &mut fonts, 1280, 720, false, false);
+        let export_720p_ms = t6.elapsed().as_secs_f64() * 1000.0;
+
+        println!("=== RENDER PERFORMANCE BENCHMARK ===");
+        println!("Cold 960x540 HQ (Zoom+Radial+Gauss+Glow+Border): {:.2} ms", cold_hq_ms);
+        println!("Gaussian Blur drag (533x300 interactive):         {:.2} ms/frame ({:.0} FPS)", gauss_drag_avg_ms, 1000.0 / gauss_drag_avg_ms.max(0.01));
+        println!("Zoom Blur drag     (533x300 interactive):         {:.2} ms/frame ({:.0} FPS)", zoom_drag_avg_ms, 1000.0 / zoom_drag_avg_ms.max(0.01));
+        println!("Radial Blur drag   (533x300 interactive):         {:.2} ms/frame ({:.0} FPS)", radial_drag_avg_ms, 1000.0 / radial_drag_avg_ms.max(0.01));
+        println!("Border Size drag   (533x300 interactive):         {:.2} ms/frame ({:.0} FPS)", border_drag_avg_ms, 1000.0 / border_drag_avg_ms.max(0.01));
+        println!("Text Dragging      (960x540 FULL HQ):             {:.2} ms/frame ({:.0} FPS)", text_drag_hq_avg_ms, 1000.0 / text_drag_hq_avg_ms.max(0.01));
+        println!("Full 1280x720 Export (uncached HQ):               {:.2} ms", export_720p_ms);
+
+        assert!(gauss_drag_avg_ms < 25.0, "Gaussian drag too slow: {:.2}ms", gauss_drag_avg_ms);
+        assert!(zoom_drag_avg_ms < 35.0, "Zoom drag too slow: {:.2}ms", zoom_drag_avg_ms);
+        assert!(radial_drag_avg_ms < 35.0, "Radial drag too slow: {:.2}ms", radial_drag_avg_ms);
+        assert!(border_drag_avg_ms < 20.0, "Border drag too slow: {:.2}ms", border_drag_avg_ms);
+        assert!(text_drag_hq_avg_ms < 15.0, "Text drag too slow: {:.2}ms", text_drag_hq_avg_ms);
+    }
+}

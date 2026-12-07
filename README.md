@@ -5,10 +5,10 @@ The easiest way to make clean Minecraft YouTube thumbnails in the style of **[@A
 ## Features
 
 - **1280×720 YouTube-ready export** — crisp PNG/JPG export in one click (`Ctrl+E`).
-- **Instant background blur & color controls** — smooth Gaussian blur, brightness, contrast, saturation, and optional vignette.
-- **Gradient & glowing text** — multi-line title & subtitle with customizable top-to-bottom color gradients, soft outer glow, drop shadow, stroke, rotation, and drag-to-position directly on the canvas.
+- **Fast real-time blur & color controls** — lag-free Gaussian, Zoom, and Radial blur sliders with multi-stage caching, brightness, contrast, saturation, inset border frame, and optional vignette.
+- **72+ gradients & glowing text** — 72 curated gradients across 8 categories (with 3-stop Mid color picker & randomizer), multi-line title & subtitle with independent styling, soft outer glow, drop shadow, outline, rotation, and drag-to-position directly on the canvas.
 - **Paste or drop anything** — press `Ctrl+V` (supports Windows Clipboard History `Win+V`) or drag & drop `.png`, `.jpg`, `.webp`, or Paint.NET `.pdn` files straight onto the window.
-- **One-click style presets** — switch gradient/glow themes instantly (`Ctrl+1`–`Ctrl+5`) or save/load your own JSON templates.
+- **One-click style presets** — switch gradient/glow themes instantly (`Ctrl+1`–`Ctrl+8`) or save/load your own JSON templates.
 - **Native & lightweight** — fast Rust desktop app (Windows & Linux) + CLI batch mode for automating thumbnails.
 
 ## Quick Start
@@ -34,7 +34,7 @@ The compiled executable will be at `target/release/thumbnail-maker.exe` (or `tar
 | Paste image from clipboard (`Win+V` supported) | `Ctrl+V` |
 | Open background image / `.pdn` | `Ctrl+O` |
 | Export thumbnail (`1280×720` PNG) | `Ctrl+E` |
-| Quick style presets | `Ctrl+1` – `Ctrl+5` |
+| Quick style presets | `Ctrl+1` – `Ctrl+8` |
 | Move text / badge | Drag directly on preview |
 | Resize text | Scroll wheel over canvas |
 

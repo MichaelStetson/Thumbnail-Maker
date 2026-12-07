@@ -29,6 +29,7 @@ impl ResolutionPreset {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BlurSettings {
     /// Paint.NET-style Zoom Blur amount (0..100). Default ~28.
     pub zoom_blur: f32,
@@ -64,6 +65,7 @@ impl Default for BlurSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ColorGradeSettings {
     /// Background zoom factor (1.0..2.5).
     pub bg_zoom: f32,
@@ -122,12 +124,13 @@ impl OuterRimMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FrameSettings {
     pub enabled: bool,
     pub rim_mode: OuterRimMode,
-    /// Horizontal margin in px at 1920x1080 reference (default ~32px, matches augis_L2/L3).
+    /// Horizontal margin in px at 1920x1080 reference.
     pub margin_x: f32,
-    /// Vertical margin in px at 1920x1080 reference (default ~27px, matches augis_L2/L3).
+    /// Vertical margin in px at 1920x1080 reference.
     pub margin_y: f32,
     pub lock_margin: bool,
     /// Gaussian blur applied to the outer border rim (px at 1080p).
@@ -200,6 +203,7 @@ pub enum TextAlign {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GradientFill {
     pub use_gradient: bool,
     pub color_start: [u8; 3],
@@ -268,7 +272,9 @@ pub struct TextLayer {
     /// Line height multiplier for multi-line text.
     pub line_height: f32,
     /// Rotation angle in degrees (-45..45).
+    #[serde(default)]
     pub rotation_deg: f32,
+    #[serde(default)]
     pub fill: GradientFill,
     pub opacity: f32,
     // Drop shadow (Paint.NET Drop Shadow plugin equivalent)
@@ -278,15 +284,18 @@ pub struct TextLayer {
     pub shadow_offset_y: f32,
     pub shadow_blur: f32,
     pub shadow_opacity: f32,
-    // Colored Glow (like Astralis neon thumbnails)
+    // Colored Glow (neon thumbnail glow)
     pub glow_enabled: bool,
     pub glow_match_text: bool,
     pub glow_color: [u8; 3],
     pub glow_radius: f32,
     pub glow_intensity: f32,
     // Outline / Stroke
+    #[serde(default)]
     pub outline_enabled: bool,
+    #[serde(default)]
     pub outline_color: [u8; 3],
+    #[serde(default)]
     pub outline_width: f32,
 }
 
@@ -296,7 +305,7 @@ impl TextLayer {
             id,
             name: "Title".to_string(),
             visible: true,
-            text: "Astralis".to_string(),
+            text: "Title".to_string(),
             font_name,
             font_size: 245.0,
             x: 0.5,
@@ -383,12 +392,16 @@ pub struct OverlayLayer {
     /// Scale relative to canvas height (0.05..2.0).
     pub scale: f32,
     pub opacity: f32,
+    #[serde(default)]
     pub rotation_deg: f32,
-    /// 3D perspective horizontal tilt (-45..45 deg, like Exhibition Reborn ClickGUI!).
+    /// 3D perspective horizontal tilt (-45..45 deg).
+    #[serde(default)]
     pub tilt_yaw_deg: f32,
     /// 3D perspective vertical tilt (-45..45 deg).
+    #[serde(default)]
     pub tilt_pitch_deg: f32,
     /// Place overlay in front of text (true) or behind text (false).
+    #[serde(default)]
     pub above_text: bool,
     pub shadow_enabled: bool,
     pub shadow_blur: f32,
@@ -434,14 +447,25 @@ pub struct MaskBrushStroke {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThumbnailProject {
     pub resolution: ResolutionPreset,
+    #[serde(default)]
     pub blur: BlurSettings,
+    #[serde(default)]
     pub grade: ColorGradeSettings,
+    #[serde(default)]
     pub frame: FrameSettings,
+    #[serde(default)]
     pub texts: Vec<TextLayer>,
+    #[serde(default)]
     pub overlays: Vec<OverlayLayer>,
     /// Hand-painted sharp cutout strokes (lets you keep sword/player sharp over blurred BG).
+    #[serde(default)]
     pub sharp_strokes: Vec<MaskBrushStroke>,
+    #[serde(default = "default_next_id")]
     pub next_id: u64,
+}
+
+fn default_next_id() -> u64 {
+    10
 }
 
 impl ThumbnailProject {
@@ -468,56 +492,146 @@ impl ThumbnailProject {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientCategory {
+    Neon,
+    Pastel,
+    FireGold,
+    IceOcean,
+    MintToxic,
+    PurplePink,
+    ChromeDark,
+    TriColor,
+}
+
+impl GradientCategory {
+    pub const ALL: &'static [GradientCategory] = &[
+        Self::Neon,
+        Self::Pastel,
+        Self::FireGold,
+        Self::IceOcean,
+        Self::MintToxic,
+        Self::PurplePink,
+        Self::ChromeDark,
+        Self::TriColor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neon => "Neon",
+            Self::Pastel => "Pastel",
+            Self::FireGold => "Fire & Gold",
+            Self::IceOcean => "Ice & Ocean",
+            Self::MintToxic => "Mint & Lime",
+            Self::PurplePink => "Purple & Pink",
+            Self::ChromeDark => "Chrome & Mono",
+            Self::TriColor => "3-Stop",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GradientPreset {
+    pub name: &'static str,
+    pub category: GradientCategory,
     pub start: [u8; 3],
     pub mid: Option<[u8; 3]>,
     pub end: [u8; 3],
     pub angle_deg: f32,
 }
 
-/// 32 vibrant nameless gradient presets (your Paint.NET favorites + curated combos).
+/// 72 curated high-contrast YouTube thumbnail gradient presets across 8 categories.
+/// Indices 0..12 preserve the original core combos so existing styles stay identical.
 pub const GRADIENT_PRESETS: &[GradientPreset] = &[
-    // Row 1
-    GradientPreset { start: [244, 214, 255], mid: None, end: [255, 144, 232], angle_deg: 0.0 },
-    GradientPreset { start: [236, 146, 255], mid: None, end: [94, 174, 255], angle_deg: 0.0 },
-    GradientPreset { start: [141, 240, 255], mid: None, end: [126, 96, 255], angle_deg: 0.0 },
-    GradientPreset { start: [72, 232, 255], mid: Some([255, 146, 240]), end: [72, 232, 255], angle_deg: 0.0 },
-    // Row 2
-    GradientPreset { start: [255, 92, 46], mid: None, end: [255, 42, 224], angle_deg: 0.0 },
-    GradientPreset { start: [90, 98, 255], mid: None, end: [176, 255, 190], angle_deg: 0.0 },
-    GradientPreset { start: [106, 212, 255], mid: None, end: [248, 132, 255], angle_deg: 45.0 },
-    GradientPreset { start: [168, 66, 255], mid: None, end: [94, 236, 255], angle_deg: 0.0 },
-    // Row 3
-    GradientPreset { start: [118, 98, 255], mid: None, end: [255, 48, 196], angle_deg: 0.0 },
-    GradientPreset { start: [242, 70, 255], mid: None, end: [43, 139, 255], angle_deg: 0.0 },
-    GradientPreset { start: [152, 152, 158], mid: Some([232, 232, 236]), end: [255, 255, 255], angle_deg: 90.0 },
-    GradientPreset { start: [255, 232, 110], mid: None, end: [255, 128, 32], angle_deg: 90.0 },
-    // Row 4
-    GradientPreset { start: [255, 65, 108], mid: None, end: [255, 75, 43], angle_deg: 0.0 },
-    GradientPreset { start: [255, 154, 158], mid: None, end: [254, 207, 239], angle_deg: 0.0 },
-    GradientPreset { start: [255, 126, 95], mid: None, end: [254, 180, 123], angle_deg: 0.0 },
-    GradientPreset { start: [255, 210, 0], mid: None, end: [247, 151, 30], angle_deg: 45.0 },
-    // Row 5
-    GradientPreset { start: [168, 255, 120], mid: None, end: [120, 255, 214], angle_deg: 0.0 },
-    GradientPreset { start: [0, 242, 96], mid: None, end: [5, 117, 230], angle_deg: 0.0 },
-    GradientPreset { start: [67, 233, 123], mid: None, end: [56, 249, 215], angle_deg: 0.0 },
-    GradientPreset { start: [212, 252, 121], mid: None, end: [150, 230, 161], angle_deg: 90.0 },
-    // Row 6
-    GradientPreset { start: [224, 247, 255], mid: None, end: [79, 172, 254], angle_deg: 90.0 },
-    GradientPreset { start: [0, 210, 255], mid: None, end: [58, 123, 213], angle_deg: 0.0 },
-    GradientPreset { start: [79, 172, 254], mid: None, end: [0, 242, 254], angle_deg: 0.0 },
-    GradientPreset { start: [161, 196, 253], mid: None, end: [194, 233, 251], angle_deg: 45.0 },
-    // Row 7
-    GradientPreset { start: [196, 113, 245], mid: None, end: [250, 113, 205], angle_deg: 0.0 },
-    GradientPreset { start: [102, 126, 234], mid: None, end: [118, 75, 162], angle_deg: 0.0 },
-    GradientPreset { start: [248, 87, 166], mid: None, end: [255, 88, 88], angle_deg: 0.0 },
-    GradientPreset { start: [157, 80, 187], mid: None, end: [110, 72, 170], angle_deg: 90.0 },
-    // Row 8
-    GradientPreset { start: [18, 194, 233], mid: Some([196, 113, 237]), end: [246, 79, 89], angle_deg: 0.0 },
-    GradientPreset { start: [255, 110, 196], mid: Some([120, 115, 245]), end: [74, 222, 255], angle_deg: 0.0 },
-    GradientPreset { start: [255, 238, 147], mid: Some([255, 148, 210]), end: [130, 180, 255], angle_deg: 0.0 },
-    GradientPreset { start: [255, 255, 255], mid: Some([195, 225, 255]), end: [130, 185, 255], angle_deg: 90.0 },
+    // ── Original 12 core favorites (indices 0..12) ─────────────────────────────────
+    GradientPreset { name: "Pastel Blossom", category: GradientCategory::Pastel, start: [244, 214, 255], mid: None, end: [255, 144, 232], angle_deg: 0.0 },
+    GradientPreset { name: "Pink Sky", category: GradientCategory::Neon, start: [236, 146, 255], mid: None, end: [94, 174, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Cyan Violet", category: GradientCategory::Neon, start: [141, 240, 255], mid: None, end: [126, 96, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Cyber Tri-Glow", category: GradientCategory::TriColor, start: [72, 232, 255], mid: Some([255, 146, 240]), end: [72, 232, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Hyper Flame", category: GradientCategory::Neon, start: [255, 92, 46], mid: None, end: [255, 42, 224], angle_deg: 0.0 },
+    GradientPreset { name: "Indigo Mint", category: GradientCategory::MintToxic, start: [90, 98, 255], mid: None, end: [176, 255, 190], angle_deg: 0.0 },
+    GradientPreset { name: "Diag Neon Pink", category: GradientCategory::Neon, start: [106, 212, 255], mid: None, end: [248, 132, 255], angle_deg: 45.0 },
+    GradientPreset { name: "Ultraviolet Cyan", category: GradientCategory::Neon, start: [168, 66, 255], mid: None, end: [94, 236, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Electric Magenta", category: GradientCategory::PurplePink, start: [118, 98, 255], mid: None, end: [255, 48, 196], angle_deg: 0.0 },
+    GradientPreset { name: "Plasma Pulse", category: GradientCategory::Neon, start: [242, 70, 255], mid: None, end: [43, 139, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Liquid Chrome", category: GradientCategory::ChromeDark, start: [152, 152, 158], mid: Some([232, 232, 236]), end: [255, 255, 255], angle_deg: 90.0 },
+    GradientPreset { name: "Solar Gold", category: GradientCategory::FireGold, start: [255, 232, 110], mid: None, end: [255, 128, 32], angle_deg: 90.0 },
+
+    // ── Neon (indices 12..15) ──────────────────────────────────────────────────────
+    GradientPreset { name: "Synthwave Beam", category: GradientCategory::Neon, start: [255, 36, 152], mid: None, end: [0, 234, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Laser Lime-Cyan", category: GradientCategory::Neon, start: [190, 255, 42], mid: None, end: [0, 240, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Volt Overdrive", category: GradientCategory::Neon, start: [255, 240, 56], mid: None, end: [255, 48, 178], angle_deg: 45.0 },
+
+    // ── Pastel (indices 15..23) ────────────────────────────────────────────────────
+    GradientPreset { name: "Sakura Cream", category: GradientCategory::Pastel, start: [255, 168, 198], mid: None, end: [255, 232, 244], angle_deg: 0.0 },
+    GradientPreset { name: "Cotton Candy", category: GradientCategory::Pastel, start: [255, 178, 230], mid: None, end: [154, 224, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Peach Sorbet", category: GradientCategory::Pastel, start: [255, 166, 146], mid: None, end: [255, 226, 174], angle_deg: 0.0 },
+    GradientPreset { name: "Lavender Mist", category: GradientCategory::Pastel, start: [206, 176, 255], mid: None, end: [168, 226, 255], angle_deg: 45.0 },
+    GradientPreset { name: "Matcha Milk", category: GradientCategory::Pastel, start: [182, 248, 198], mid: None, end: [236, 255, 212], angle_deg: 90.0 },
+    GradientPreset { name: "Baby Blue Cloud", category: GradientCategory::Pastel, start: [164, 214, 255], mid: None, end: [232, 246, 255], angle_deg: 90.0 },
+    GradientPreset { name: "Rose Quartz", category: GradientCategory::Pastel, start: [255, 184, 196], mid: None, end: [224, 188, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Lemon Cream", category: GradientCategory::Pastel, start: [255, 246, 164], mid: None, end: [255, 192, 206], angle_deg: 45.0 },
+
+    // ── Fire & Gold (indices 23..31) ───────────────────────────────────────────────
+    GradientPreset { name: "Sunset Fire", category: GradientCategory::FireGold, start: [255, 65, 108], mid: None, end: [255, 148, 36], angle_deg: 0.0 },
+    GradientPreset { name: "Crimson Inferno", category: GradientCategory::FireGold, start: [255, 42, 74], mid: None, end: [255, 118, 32], angle_deg: 90.0 },
+    GradientPreset { name: "Molten Gold", category: GradientCategory::FireGold, start: [255, 245, 158], mid: None, end: [232, 142, 18], angle_deg: 90.0 },
+    GradientPreset { name: "Amber Blaze", category: GradientCategory::FireGold, start: [255, 210, 0], mid: None, end: [247, 126, 24], angle_deg: 45.0 },
+    GradientPreset { name: "Rose Gold", category: GradientCategory::FireGold, start: [255, 222, 204], mid: None, end: [234, 134, 148], angle_deg: 90.0 },
+    GradientPreset { name: "Tangerine Rush", category: GradientCategory::FireGold, start: [255, 126, 78], mid: None, end: [255, 208, 96], angle_deg: 0.0 },
+    GradientPreset { name: "Phoenix Flare", category: GradientCategory::FireGold, start: [255, 244, 128], mid: None, end: [255, 52, 82], angle_deg: 90.0 },
+    GradientPreset { name: "Royal Champagne", category: GradientCategory::FireGold, start: [255, 248, 214], mid: None, end: [224, 174, 92], angle_deg: 90.0 },
+
+    // ── Ice & Ocean (indices 31..40) ───────────────────────────────────────────────
+    GradientPreset { name: "Glacier White", category: GradientCategory::IceOcean, start: [236, 250, 255], mid: None, end: [82, 178, 255], angle_deg: 90.0 },
+    GradientPreset { name: "Arctic Cyan", category: GradientCategory::IceOcean, start: [112, 248, 255], mid: None, end: [46, 132, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Electric Ocean", category: GradientCategory::IceOcean, start: [0, 210, 255], mid: None, end: [58, 123, 213], angle_deg: 0.0 },
+    GradientPreset { name: "Aqua Surge", category: GradientCategory::IceOcean, start: [79, 172, 254], mid: None, end: [0, 242, 254], angle_deg: 0.0 },
+    GradientPreset { name: "Frost Diamond", category: GradientCategory::IceOcean, start: [255, 255, 255], mid: None, end: [118, 208, 255], angle_deg: 90.0 },
+    GradientPreset { name: "Cobalt Frost", category: GradientCategory::IceOcean, start: [164, 214, 255], mid: None, end: [74, 98, 255], angle_deg: 45.0 },
+    GradientPreset { name: "Deep Lagoon", category: GradientCategory::IceOcean, start: [64, 224, 208], mid: None, end: [44, 114, 226], angle_deg: 0.0 },
+    GradientPreset { name: "Crystal Sky", category: GradientCategory::IceOcean, start: [184, 236, 255], mid: None, end: [116, 158, 255], angle_deg: 90.0 },
+    GradientPreset { name: "Sapphire Ice", category: GradientCategory::IceOcean, start: [104, 232, 255], mid: None, end: [36, 86, 238], angle_deg: 90.0 },
+
+    // ── Mint & Lime (indices 40..48) ───────────────────────────────────────────────
+    GradientPreset { name: "Emerald Ice", category: GradientCategory::MintToxic, start: [46, 246, 148], mid: None, end: [76, 236, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Lime Glow", category: GradientCategory::MintToxic, start: [168, 255, 120], mid: None, end: [120, 255, 214], angle_deg: 0.0 },
+    GradientPreset { name: "Toxic Neon", category: GradientCategory::MintToxic, start: [186, 255, 46], mid: None, end: [28, 232, 116], angle_deg: 90.0 },
+    GradientPreset { name: "Emerald Surge", category: GradientCategory::MintToxic, start: [0, 242, 96], mid: None, end: [5, 148, 238], angle_deg: 0.0 },
+    GradientPreset { name: "Mint Breeze", category: GradientCategory::MintToxic, start: [126, 255, 198], mid: None, end: [196, 255, 240], angle_deg: 90.0 },
+    GradientPreset { name: "Venom Acid", category: GradientCategory::MintToxic, start: [224, 255, 72], mid: None, end: [48, 216, 134], angle_deg: 45.0 },
+    GradientPreset { name: "Jade Frost", category: GradientCategory::MintToxic, start: [67, 233, 123], mid: None, end: [56, 249, 215], angle_deg: 0.0 },
+    GradientPreset { name: "Spring Citrus", category: GradientCategory::MintToxic, start: [212, 252, 121], mid: None, end: [112, 238, 152], angle_deg: 90.0 },
+
+    // ── Purple & Pink (indices 48..56) ─────────────────────────────────────────────
+    GradientPreset { name: "Orchid Pop", category: GradientCategory::PurplePink, start: [196, 113, 245], mid: None, end: [250, 113, 205], angle_deg: 0.0 },
+    GradientPreset { name: "Hot Berry", category: GradientCategory::PurplePink, start: [255, 72, 168], mid: None, end: [255, 126, 126], angle_deg: 0.0 },
+    GradientPreset { name: "Amethyst Glow", category: GradientCategory::PurplePink, start: [186, 126, 255], mid: None, end: [112, 68, 236], angle_deg: 90.0 },
+    GradientPreset { name: "Bubblegum Neon", category: GradientCategory::PurplePink, start: [255, 132, 224], mid: None, end: [255, 58, 156], angle_deg: 90.0 },
+    GradientPreset { name: "Royal Violet", category: GradientCategory::PurplePink, start: [134, 154, 255], mid: None, end: [154, 72, 236], angle_deg: 0.0 },
+    GradientPreset { name: "Fuchsia Flash", category: GradientCategory::PurplePink, start: [255, 96, 238], mid: None, end: [144, 62, 255], angle_deg: 45.0 },
+    GradientPreset { name: "Crimson Orchid", category: GradientCategory::PurplePink, start: [248, 87, 166], mid: None, end: [255, 88, 88], angle_deg: 0.0 },
+    GradientPreset { name: "Velvet Grape", category: GradientCategory::PurplePink, start: [218, 146, 255], mid: None, end: [126, 78, 212], angle_deg: 90.0 },
+
+    // ── Chrome & Mono (indices 56..64) ─────────────────────────────────────────────
+    GradientPreset { name: "Pure Silver", category: GradientCategory::ChromeDark, start: [255, 255, 255], mid: None, end: [168, 174, 188], angle_deg: 90.0 },
+    GradientPreset { name: "Obsidian Silver", category: GradientCategory::ChromeDark, start: [242, 244, 250], mid: Some([152, 158, 174]), end: [64, 68, 82], angle_deg: 90.0 },
+    GradientPreset { name: "Steel Chrome", category: GradientCategory::ChromeDark, start: [224, 236, 250], mid: Some([156, 172, 194]), end: [246, 250, 255], angle_deg: 90.0 },
+    GradientPreset { name: "Titanium Ice", category: GradientCategory::ChromeDark, start: [255, 255, 255], mid: None, end: [168, 198, 232], angle_deg: 90.0 },
+    GradientPreset { name: "Platinum Shine", category: GradientCategory::ChromeDark, start: [255, 255, 255], mid: Some([216, 220, 230]), end: [158, 164, 178], angle_deg: 45.0 },
+    GradientPreset { name: "Pearl White", category: GradientCategory::ChromeDark, start: [255, 255, 255], mid: None, end: [224, 228, 238], angle_deg: 90.0 },
+    GradientPreset { name: "Carbon Slate", category: GradientCategory::ChromeDark, start: [198, 206, 220], mid: None, end: [92, 98, 114], angle_deg: 90.0 },
+    GradientPreset { name: "Graphite Mirror", category: GradientCategory::ChromeDark, start: [124, 130, 146], mid: Some([246, 248, 255]), end: [136, 142, 158], angle_deg: 90.0 },
+
+    // ── 3-Stop Multi-Color (indices 64..72) ────────────────────────────────────────
+    GradientPreset { name: "Vaporwave", category: GradientCategory::TriColor, start: [255, 110, 196], mid: Some([120, 115, 245]), end: [74, 222, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Holographic", category: GradientCategory::TriColor, start: [132, 246, 255], mid: Some([255, 176, 244]), end: [255, 244, 152], angle_deg: 45.0 },
+    GradientPreset { name: "Hyper Rainbow", category: GradientCategory::TriColor, start: [255, 76, 132], mid: Some([255, 224, 72]), end: [56, 236, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Aurora Borealis", category: GradientCategory::TriColor, start: [62, 255, 168], mid: Some([72, 216, 255]), end: [178, 96, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Sunset Prism", category: GradientCategory::TriColor, start: [18, 194, 233], mid: Some([196, 113, 237]), end: [246, 79, 89], angle_deg: 0.0 },
+    GradientPreset { name: "Pastel Rainbow", category: GradientCategory::TriColor, start: [255, 238, 147], mid: Some([255, 148, 210]), end: [130, 180, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Plasma Storm", category: GradientCategory::TriColor, start: [255, 58, 138], mid: Some([164, 72, 255]), end: [42, 234, 255], angle_deg: 0.0 },
+    GradientPreset { name: "Diamond Ice Tri", category: GradientCategory::TriColor, start: [255, 255, 255], mid: Some([188, 226, 255]), end: [108, 168, 255], angle_deg: 90.0 },
 ];
 
 pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
@@ -538,7 +652,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[1], true);
         }
-        "myau" => {
+        "cyan_purple" => {
             project.blur = BlurSettings {
                 zoom_blur: 34.0,
                 radial_blur_deg: 1.0,
@@ -551,7 +665,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[2], true);
         }
-        "astralis_review" => {
+        "pastel_pink" => {
             project.blur = BlurSettings {
                 zoom_blur: 32.0,
                 radial_blur_deg: 0.0,
@@ -564,7 +678,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[0], true);
         }
-        "astralis_neon" => {
+        "neon_tri" => {
             project.blur = BlurSettings {
                 zoom_blur: 36.0,
                 radial_blur_deg: 1.5,
@@ -577,7 +691,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[3], true);
         }
-        "raven" => {
+        "diag_cyan_pink" => {
             project.blur = BlurSettings {
                 zoom_blur: 30.0,
                 radial_blur_deg: 1.5,
@@ -590,7 +704,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[6], true);
         }
-        "flux" => {
+        "indigo_mint" => {
             project.blur = BlurSettings {
                 zoom_blur: 28.0,
                 radial_blur_deg: 2.5,
@@ -603,7 +717,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[5], true);
         }
-        "gothaj" => {
+        "purple_cyan" => {
             project.blur = BlurSettings {
                 zoom_blur: 36.0,
                 radial_blur_deg: 0.0,
@@ -616,7 +730,7 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
             };
             apply_gradient_to_all(project, &GRADIENT_PRESETS[7], true);
         }
-        "exhibition" => {
+        "chrome_right" => {
             project.blur = BlurSettings {
                 zoom_blur: 34.0,
                 radial_blur_deg: 3.0,
@@ -638,6 +752,32 @@ pub fn apply_style_preset(project: &mut ThumbnailProject, preset_key: &str) {
                 s.y = 0.63;
                 s.align = TextAlign::Center;
             }
+        }
+        "sunset_fire" => {
+            project.blur = BlurSettings {
+                zoom_blur: 32.0,
+                radial_blur_deg: 2.0,
+                gaussian_blur: 3.0,
+                center_x: 0.5,
+                center_y: 0.5,
+                center_sharp_radius: 0.0,
+                center_sharp_feather: 0.22,
+                quality_samples: 24,
+            };
+            apply_gradient_to_all(project, &GRADIENT_PRESETS[23], true);
+        }
+        "emerald_ice" => {
+            project.blur = BlurSettings {
+                zoom_blur: 30.0,
+                radial_blur_deg: 1.5,
+                gaussian_blur: 3.0,
+                center_x: 0.5,
+                center_y: 0.5,
+                center_sharp_radius: 0.0,
+                center_sharp_feather: 0.22,
+                quality_samples: 24,
+            };
+            apply_gradient_to_all(project, &GRADIENT_PRESETS[40], true);
         }
         _ => {}
     }

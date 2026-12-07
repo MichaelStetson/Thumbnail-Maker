@@ -1,7 +1,7 @@
 use crate::fonts::FontLibrary;
 use crate::model::{
-    apply_style_preset, lerp_rgb, MaskBrushStroke, OuterRimMode, OverlayLayer, ResolutionPreset,
-    TextLayer, ThumbnailProject, GRADIENT_PRESETS,
+    apply_style_preset, lerp_rgb, GradientCategory, GradientPreset, MaskBrushStroke, OuterRimMode,
+    OverlayLayer, ResolutionPreset, TextLayer, ThumbnailProject, GRADIENT_PRESETS,
 };
 use crate::pdn::load_background_image;
 use crate::projects::{self, ProjectSummary};
@@ -46,10 +46,16 @@ enum SelectedLayerKind {
     Overlay(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    Text(u64),
+    Overlay(u64),
+    Background,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DragState {
-    id: u64,
-    is_text: bool,
+    target: DragTarget,
     start_mouse_norm: (f32, f32),
     start_pos: (f32, f32),
 }
@@ -81,10 +87,14 @@ pub struct ThumbnailApp {
     orig_tex: Option<egui::TextureHandle>,
     layer_bounds: Vec<LayerBounds>,
     dirty: bool,
+    needs_hq_refine: bool,
     last_render_ms: f32,
 
     selected_layer: SelectedLayerKind,
     font_search: String,
+    gradient_cat_filter: Option<GradientCategory>,
+    sync_all_text_style: bool,
+    grad_rng_seed: u64,
 
     canvas_tool: CanvasTool,
     brush_radius: f32,
@@ -150,9 +160,16 @@ impl ThumbnailApp {
             orig_tex: None,
             layer_bounds: Vec::new(),
             dirty: true,
+            needs_hq_refine: false,
             last_render_ms: 0.0,
             selected_layer: SelectedLayerKind::Title,
             font_search: String::new(),
+            gradient_cat_filter: None,
+            sync_all_text_style: true,
+            grad_rng_seed: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64 | 1)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15),
             canvas_tool: CanvasTool::MoveLayers,
             brush_radius: 0.09,
             brush_softness: 0.55,
@@ -170,7 +187,7 @@ impl ThumbnailApp {
             has_active_session: start_in_editor,
             projects_loaded_once: false,
             current_project_id: None,
-            current_project_name: "Astralis".to_string(),
+            current_project_name: "Untitled Thumbnail".to_string(),
             project_search: String::new(),
             saved_projects: Vec::new(),
             project_thumbs: HashMap::new(),
@@ -417,15 +434,32 @@ impl ThumbnailApp {
         (pw, ph)
     }
 
+    fn interactive_preview_dims(&self) -> (u32, u32) {
+        let (tw, th) = self.target_export_dims();
+        let max_h = 300.0_f32;
+        let scale = (max_h / th as f32).min(1.0);
+        let pw = ((tw as f32 * scale).round() as u32).max(160);
+        let ph = ((th as f32 * scale).round() as u32).max(90);
+        (pw, ph)
+    }
+
+    fn active_text_index(&self) -> usize {
+        match self.selected_layer {
+            SelectedLayerKind::Subtitle if self.project.texts.len() > 1 => 1,
+            _ => 0,
+        }
+    }
+
     fn render_full_res(&mut self) -> RgbaImage {
         let (w, h) = self.target_export_dims();
-        let (img, _) = self.engine.render(
+        let (img, _) = self.engine.render_ex(
             &self.project,
             self.source_bg.as_ref(),
             self.bg_version,
             &mut self.fonts,
             w,
             h,
+            false,
             false,
         );
         img
@@ -582,12 +616,26 @@ impl ThumbnailApp {
     }
 
     fn update_preview_if_dirty(&mut self, ctx: &egui::Context) {
-        if !self.dirty && self.preview_tex.is_some() {
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if !self.dirty && !(self.needs_hq_refine && !pointer_down) && self.preview_tex.is_some() {
             return;
         }
+
+        let is_fast_layer_drag = matches!(
+            self.drag_state,
+            Some(DragState {
+                target: DragTarget::Text(_) | DragTarget::Overlay(_),
+                ..
+            })
+        );
+        let interactive = pointer_down && self.dirty && !is_fast_layer_drag;
         let t0 = Instant::now();
-        let (pw, ph) = self.preview_dims();
-        let (img, bounds) = self.engine.render(
+        let (pw, ph) = if interactive {
+            self.interactive_preview_dims()
+        } else {
+            self.preview_dims()
+        };
+        let (img, bounds) = self.engine.render_ex(
             &self.project,
             self.source_bg.as_ref(),
             self.bg_version,
@@ -595,10 +643,19 @@ impl ThumbnailApp {
             pw,
             ph,
             true,
+            interactive,
         );
         self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.layer_bounds = bounds;
-        self.last_preview_img = Some(img.clone());
+
+        if interactive {
+            self.needs_hq_refine = true;
+            self.dirty = false;
+        } else {
+            self.needs_hq_refine = false;
+            self.dirty = false;
+            self.last_preview_img = Some(img.clone());
+        }
 
         let color_img = egui::ColorImage::from_rgba_unmultiplied(
             [img.width() as usize, img.height() as usize],
@@ -614,23 +671,33 @@ impl ThumbnailApp {
             ));
         }
 
-        if self.orig_tex.is_none() {
-            if let Some(ref bg) = self.source_bg {
-                let small =
-                    image::imageops::resize(bg, pw, ph, image::imageops::FilterType::Triangle);
-                let orig_ci = egui::ColorImage::from_rgba_unmultiplied(
-                    [small.width() as usize, small.height() as usize],
-                    small.as_raw(),
-                );
-                self.orig_tex = Some(ctx.load_texture(
-                    "orig_preview",
-                    orig_ci,
-                    egui::TextureOptions::LINEAR,
-                ));
+        if !interactive {
+            let need_orig = match &self.orig_tex {
+                None => true,
+                Some(t) => t.size() != [pw as usize, ph as usize],
+            };
+            if need_orig {
+                if let Some(ref bg) = self.source_bg {
+                    let small =
+                        image::imageops::resize(bg, pw, ph, image::imageops::FilterType::Triangle);
+                    let orig_ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [small.width() as usize, small.height() as usize],
+                        small.as_raw(),
+                    );
+                    if let Some(tex) = &mut self.orig_tex {
+                        tex.set(orig_ci, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.orig_tex = Some(ctx.load_texture(
+                            "orig_preview",
+                            orig_ci,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                } else {
+                    self.orig_tex = None;
+                }
             }
         }
-
-        self.dirty = false;
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -720,10 +787,10 @@ impl ThumbnailApp {
         };
 
         let preview = match &self.last_preview_img {
-            Some(img) => img.clone(),
-            None => {
+            Some(img) if !self.dirty && !self.needs_hq_refine => img.clone(),
+            _ => {
                 let (pw, ph) = self.preview_dims();
-                let (img, _) = self.engine.render(
+                let (img, _) = self.engine.render_ex(
                     &self.project,
                     self.source_bg.as_ref(),
                     self.bg_version,
@@ -731,6 +798,7 @@ impl ThumbnailApp {
                     pw,
                     ph,
                     true,
+                    false,
                 );
                 img
             }
@@ -778,6 +846,7 @@ impl ThumbnailApp {
         self.current_project_name = "Untitled Thumbnail".to_string();
         self.screen = AppScreen::Editor;
         self.has_active_session = true;
+        self.needs_hq_refine = false;
         self.dirty = true;
         self.set_status("Started new project (Ctrl+N)", false);
     }
@@ -799,6 +868,7 @@ impl ThumbnailApp {
                 self.current_project_name = meta.name.clone();
                 self.screen = AppScreen::Editor;
                 self.has_active_session = true;
+                self.needs_hq_refine = false;
                 self.dirty = true;
                 self.set_status(format!("Opened project \"{}\"", meta.name), false);
             }
@@ -983,7 +1053,6 @@ impl ThumbnailApp {
                 let next = !self.project.texts[0].glow_enabled;
                 for t in &mut self.project.texts {
                     t.glow_enabled = next;
-                    t.glow_match_text = true;
                 }
                 self.commit_history_now(Some("Toggle Glow"));
                 self.dirty = true;
@@ -1011,14 +1080,14 @@ impl ThumbnailApp {
 
             // Ctrl+1..8 instant style presets
             let preset_keys = [
-                (egui::Key::Num1, "pink_blue", "Pink → Blue"),
-                (egui::Key::Num2, "myau", "Myau"),
-                (egui::Key::Num3, "astralis_review", "Astralis Pastel"),
-                (egui::Key::Num4, "astralis_neon", "Astralis Neon"),
-                (egui::Key::Num5, "raven", "Raven B4"),
-                (egui::Key::Num6, "flux", "Flux"),
-                (egui::Key::Num7, "gothaj", "Gothaj"),
-                (egui::Key::Num8, "exhibition", "Exhibition"),
+                (egui::Key::Num1, "pink_blue", "Pink -> Blue"),
+                (egui::Key::Num2, "cyan_purple", "Cyan -> Purple"),
+                (egui::Key::Num3, "pastel_pink", "Pastel Pink"),
+                (egui::Key::Num4, "neon_tri", "Neon Tri-Glow"),
+                (egui::Key::Num5, "diag_cyan_pink", "Diag Cyan -> Pink"),
+                (egui::Key::Num6, "indigo_mint", "Indigo -> Mint"),
+                (egui::Key::Num7, "purple_cyan", "Purple -> Cyan"),
+                (egui::Key::Num8, "chrome_right", "Chrome + Right"),
             ];
             for (k, key, label) in preset_keys {
                 if ctx.input(|i| i.key_pressed(k)) {
@@ -1128,7 +1197,7 @@ impl eframe::App for ThumbnailApp {
         // ============================================================
         egui::SidePanel::left("pdn_left_dock")
             .resizable(false)
-            .exact_width(208.0)
+            .exact_width(226.0)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(34, 34, 34))
@@ -1208,6 +1277,7 @@ impl eframe::App for ThumbnailApp {
                         ("Ctrl + 1 .. 8", "Apply Style Presets"),
                         ("Ctrl + L / Ctrl + Shift + P", "Load / Save Preset JSON"),
                         ("Ctrl + + / - / 0 / Scroll", "Zoom In / Out / Fit Window"),
+                        ("Scroll (over Canvas)", "Resize Selected Layer (Title / Sub / Overlay)"),
                         ("M / T / B / Z", "Move / Text / Sharp Brush / Blur Center"),
                         ("Hold Space", "Compare Original (Before / After)"),
                         ("Esc", "Exit Text Input / Switch to Move Tool"),
@@ -1227,6 +1297,12 @@ impl eframe::App for ThumbnailApp {
         }
 
         self.maybe_commit_history(ctx);
+
+        // Trigger immediate HQ refinement pass as soon as pointer is released
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if self.needs_hq_refine && !pointer_down {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1342,6 +1418,7 @@ impl ThumbnailApp {
                 ui.checkbox(&mut self.show_history_panel, "History Window");
                 ui.checkbox(&mut self.compare_original, "Before / After (Hold Space)");
                 if ui.checkbox(&mut self.high_res_preview, "HD 720p Preview").changed() {
+                    self.orig_tex = None;
                     self.dirty = true;
                 }
             });
@@ -1375,7 +1452,6 @@ impl ThumbnailApp {
                     let next = !self.project.texts[0].glow_enabled;
                     for t in &mut self.project.texts {
                         t.glow_enabled = next;
-                        t.glow_match_text = true;
                     }
                     self.commit_history_now(Some("Toggle Glow"));
                     self.dirty = true;
@@ -1391,14 +1467,16 @@ impl ThumbnailApp {
 
             ui.menu_button("Presets", |ui| {
                 let presets = [
-                    ("pink_blue", "Pink → Blue", "Ctrl+1"),
-                    ("myau", "Myau (Cyan → Purple)", "Ctrl+2"),
-                    ("astralis_review", "Astralis (Pastel Pink)", "Ctrl+3"),
-                    ("astralis_neon", "Astralis Neon Glow", "Ctrl+4"),
-                    ("raven", "Raven B4 (Diag Cyan → Pink)", "Ctrl+5"),
-                    ("flux", "Flux (Indigo → Mint)", "Ctrl+6"),
-                    ("gothaj", "Gothaj (Purple → Cyan)", "Ctrl+7"),
-                    ("exhibition", "Exhibition (Chrome + Right)", "Ctrl+8"),
+                    ("pink_blue", "Pink -> Blue", "Ctrl+1"),
+                    ("cyan_purple", "Cyan -> Purple", "Ctrl+2"),
+                    ("pastel_pink", "Pastel Pink", "Ctrl+3"),
+                    ("neon_tri", "Neon Tri-Glow", "Ctrl+4"),
+                    ("diag_cyan_pink", "Diag Cyan -> Pink", "Ctrl+5"),
+                    ("indigo_mint", "Indigo -> Mint", "Ctrl+6"),
+                    ("purple_cyan", "Purple -> Cyan", "Ctrl+7"),
+                    ("chrome_right", "Chrome + Right", "Ctrl+8"),
+                    ("sunset_fire", "Sunset Fire", ""),
+                    ("emerald_ice", "Emerald -> Ice", ""),
                 ];
                 for (key, label, sc) in presets {
                     if menu_item(ui, label, sc) {
@@ -1490,8 +1568,9 @@ impl ThumbnailApp {
             ui.separator();
 
             // Paint.NET-style Font & Quick Text Bar right on the top toolbar!
+            let target_idx = self.active_text_index();
             ui.label(egui::RichText::new("Font:").weak().size(12.0));
-            let cur_font = self.project.texts[0].font_name.clone();
+            let cur_font = self.project.texts[target_idx].font_name.clone();
             let mut picked_font: Option<String> = None;
             egui::ComboBox::from_id_salt("pdn_top_font")
                 .selected_text(&cur_font)
@@ -1518,8 +1597,12 @@ impl ThumbnailApp {
                     }
                 });
             if let Some(new_font) = picked_font {
-                for t in &mut self.project.texts {
-                    t.font_name = new_font.clone();
+                if self.sync_all_text_style {
+                    for t in &mut self.project.texts {
+                        t.font_name = new_font.clone();
+                    }
+                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                    t.font_name = new_font;
                 }
                 self.mark_edit("Change Font");
             }
@@ -1539,24 +1622,35 @@ impl ThumbnailApp {
 
             ui.separator();
 
-            let mut gl = self.project.texts[0].glow_enabled;
+            let mut gl = self.project.texts[target_idx].glow_enabled;
             if ui.checkbox(&mut gl, "Glow").on_hover_text("Toggle Text Glow (Ctrl+G)").changed() {
-                for t in &mut self.project.texts {
+                if self.sync_all_text_style {
+                    for t in &mut self.project.texts {
+                        t.glow_enabled = gl;
+                    }
+                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                     t.glow_enabled = gl;
-                    t.glow_match_text = true;
                 }
                 self.mark_edit("Toggle Glow");
             }
-            let mut sh = self.project.texts[0].shadow_enabled;
+            let mut sh = self.project.texts[target_idx].shadow_enabled;
             if ui.checkbox(&mut sh, "Shadow").changed() {
-                for t in &mut self.project.texts {
+                if self.sync_all_text_style {
+                    for t in &mut self.project.texts {
+                        t.shadow_enabled = sh;
+                    }
+                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                     t.shadow_enabled = sh;
                 }
                 self.mark_edit("Toggle Shadow");
             }
-            let mut ol = self.project.texts[0].outline_enabled;
+            let mut ol = self.project.texts[target_idx].outline_enabled;
             if ui.checkbox(&mut ol, "Outline").changed() {
-                for t in &mut self.project.texts {
+                if self.sync_all_text_style {
+                    for t in &mut self.project.texts {
+                        t.outline_enabled = ol;
+                    }
+                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                     t.outline_enabled = ol;
                 }
                 self.mark_edit("Toggle Outline");
@@ -1676,31 +1770,134 @@ impl ThumbnailApp {
         });
     }
 
-    /// Paint.NET Floating-style "Colors" Utility Window (Primary/Secondary + Pure Nameless Gradient Grid)
+    /// Paint.NET Floating-style "Colors" Utility Window (Primary/Mid/Secondary + 72+ Categorized Gradients)
     fn ui_pdn_colors_window(&mut self, ui: &mut egui::Ui) {
         pdn_utility_box(ui, "Colors", |ui| {
-            let mut fill = self.project.texts[0].fill.clone();
+            let target_idx = self.active_text_index();
+            let mut fill = self.project.texts[target_idx].fill.clone();
             let mut fill_changed = false;
+            let mut edit_label = "Text Color".to_string();
 
+            let visible_presets: Vec<&GradientPreset> = GRADIENT_PRESETS
+                .iter()
+                .filter(|gp| match self.gradient_cat_filter {
+                    None => true,
+                    Some(cat) => gp.category == cat,
+                })
+                .collect();
+
+            // Row 1: Start | Mid (optional 3-stop) | End | Swap (<>)
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Primary").size(10.5).weak());
+                    ui.label(egui::RichText::new("Start").size(10.5).weak());
                     fill_changed |= ui.color_edit_button_srgb(&mut fill.color_start).changed();
                 });
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("Secondary").size(10.5).weak());
+                    let mut has_mid = fill.color_mid.is_some();
+                    if ui
+                        .checkbox(&mut has_mid, egui::RichText::new("Mid").size(10.5))
+                        .on_hover_text("Enable 3-stop middle gradient color")
+                        .changed()
+                    {
+                        fill.color_mid = if has_mid {
+                            Some(lerp_rgb(fill.color_start, fill.color_end, 0.5))
+                        } else {
+                            None
+                        };
+                        fill_changed = true;
+                        edit_label = "Mid Color".to_string();
+                    }
+                    if let Some(ref mut mid_col) = fill.color_mid {
+                        fill_changed |= ui.color_edit_button_srgb(mid_col).changed();
+                    } else if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("+").size(10.5).weak())
+                                .min_size(egui::vec2(34.0, 18.0)),
+                        )
+                        .on_hover_text("Add middle gradient color")
+                        .clicked()
+                    {
+                        fill.color_mid = Some(lerp_rgb(fill.color_start, fill.color_end, 0.5));
+                        fill_changed = true;
+                        edit_label = "Mid Color".to_string();
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("End").size(10.5).weak());
                     fill_changed |= ui.color_edit_button_srgb(&mut fill.color_end).changed();
                 });
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new("Swap").size(10.5).weak());
-                    if ui.button("<>").on_hover_text("Swap Primary & Secondary").clicked() {
+                    if ui
+                        .button("<>")
+                        .on_hover_text("Swap Start & End Colors")
+                        .clicked()
+                    {
                         std::mem::swap(&mut fill.color_start, &mut fill.color_end);
                         fill_changed = true;
+                        edit_label = "Swap Colors".to_string();
                     }
                 });
             });
 
+            // Row 2: Sync All + Rand
             ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.sync_all_text_style, "Sync All")
+                    .on_hover_text(
+                        "Apply fill & gradients to all text layers.\nUncheck to style the selected Title or Subtitle independently.",
+                    );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Rand")
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(230, 236, 245)),
+                            )
+                            .fill(egui::Color32::from_rgb(54, 62, 76)),
+                        )
+                        .on_hover_text("Apply a random gradient from the visible category")
+                        .clicked()
+                        && !visible_presets.is_empty()
+                    {
+                        let mut x = self.grad_rng_seed;
+                        if x == 0 {
+                            x = 0x9E37_79B9_7F4A_7C15;
+                        }
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        self.grad_rng_seed = x;
+                        let mut idx = (x as usize) % visible_presets.len();
+                        let matches_cur = |gp: &GradientPreset| {
+                            fill.use_gradient
+                                && fill.color_start == gp.start
+                                && fill.color_mid == gp.mid
+                                && fill.color_end == gp.end
+                                && (fill.angle_deg - gp.angle_deg).abs() < 1.0
+                        };
+                        if visible_presets.len() > 1 && matches_cur(visible_presets[idx]) {
+                            idx = (idx + 1) % visible_presets.len();
+                        }
+                        let gp = visible_presets[idx];
+                        fill.use_gradient = true;
+                        fill.color_start = gp.start;
+                        fill.color_mid = gp.mid;
+                        fill.color_end = gp.end;
+                        fill.angle_deg = gp.angle_deg;
+                        fill_changed = true;
+                        edit_label = format!("Gradient: {}", gp.name);
+                        self.set_status(
+                            format!("Random gradient: {} ({:.0}°)", gp.name, gp.angle_deg),
+                            false,
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 fill_changed |= ui.checkbox(&mut fill.use_gradient, "Gradient").changed();
                 if fill.use_gradient {
@@ -1730,77 +1927,188 @@ impl ThumbnailApp {
             }
 
             if fill_changed {
-                for t in &mut self.project.texts {
+                if self.sync_all_text_style {
+                    for t in &mut self.project.texts {
+                        t.fill = fill.clone();
+                    }
+                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                     t.fill = fill.clone();
                 }
-                self.mark_edit("Text Color");
+                self.mark_edit(&edit_label);
             }
 
             ui.add_space(5.0);
-            ui.label(egui::RichText::new("Palette").size(11.0).weak());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Gradients ({})", visible_presets.len()))
+                        .size(11.0)
+                        .weak(),
+                );
+                if !self.sync_all_text_style {
+                    let target_name = if target_idx == 0 { "Title" } else { "Sub" };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("[{target_name}]"))
+                                .size(10.5)
+                                .color(egui::Color32::from_rgb(130, 195, 255)),
+                        );
+                    });
+                }
+            });
             ui.add_space(2.0);
 
-            // Clean 4-column Paint.NET-style nameless gradient swatch grid (32 gradients!)
-            let cols = 4usize;
-            let gap = 3.0_f32;
-            let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
-                .floor()
-                .max(24.0);
-            let tile_h = 20.0_f32;
+            // Category Filter Pills
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                let pill = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label).size(10.0).color(if active {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_rgb(202, 206, 214)
+                        }),
+                    )
+                    .fill(if active {
+                        egui::Color32::from_rgb(45, 123, 214)
+                    } else {
+                        egui::Color32::from_rgb(50, 50, 54)
+                    })
+                    .corner_radius(3.0)
+                    .small();
+                    ui.add(btn).clicked()
+                };
 
-            egui::Grid::new("pdn_palette_grid")
-                .num_columns(cols)
-                .spacing([gap, gap])
-                .min_col_width(tile_w)
-                .max_col_width(tile_w)
-                .show(ui, |ui| {
-                    for (i, gp) in GRADIENT_PRESETS.iter().enumerate() {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(tile_w, tile_h), egui::Sense::click());
-                        let steps = 12;
-                        let sw = rect.width() / steps as f32;
-                        for s in 0..steps {
-                            let frac = s as f32 / (steps - 1) as f32;
-                            let rgb = match gp.mid {
-                                Some(m) if frac < 0.5 => lerp_rgb(gp.start, m, frac * 2.0),
-                                Some(m) => lerp_rgb(m, gp.end, (frac - 0.5) * 2.0),
-                                None => lerp_rgb(gp.start, gp.end, frac),
-                            };
-                            let r = egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + s as f32 * sw, rect.top()),
-                                egui::pos2(rect.left() + (s + 1) as f32 * sw + 0.5, rect.bottom()),
-                            );
-                            ui.painter()
-                                .rect_filled(r, 0.0, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                        }
-                        ui.painter().rect_stroke(
-                            rect,
-                            1.5,
-                            egui::Stroke::new(
-                                if resp.hovered() { 1.5_f32 } else { 0.8_f32 },
-                                if resp.hovered() {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(24, 24, 24)
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                        if resp.clicked() {
-                            for t in &mut self.project.texts {
-                                t.fill.use_gradient = true;
-                                t.fill.color_start = gp.start;
-                                t.fill.color_mid = gp.mid;
-                                t.fill.color_end = gp.end;
-                                t.fill.angle_deg = gp.angle_deg;
-                            }
-                            self.mark_edit("Gradient");
-                        }
-                        if i % cols == cols - 1 {
-                            ui.end_row();
-                        }
+                if pill(ui, "All", self.gradient_cat_filter.is_none()) {
+                    self.gradient_cat_filter = None;
+                }
+                for &cat in GradientCategory::ALL {
+                    if pill(ui, cat.label(), self.gradient_cat_filter == Some(cat)) {
+                        self.gradient_cat_filter = Some(cat);
                     }
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Scrollable 4-column Smooth 20-step Gradient Swatch Grid (72+ presets)
+            let mut clicked_preset: Option<GradientPreset> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("pdn_palette_scroll")
+                .max_height(215.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let cols = 4usize;
+                    let gap = 3.0_f32;
+                    let avail_w = (ui.available_width() - 6.0).max(100.0);
+                    let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                        .floor()
+                        .max(24.0);
+                    let tile_h = 20.0_f32;
+
+                    egui::Grid::new("pdn_palette_grid")
+                        .num_columns(cols)
+                        .spacing([gap, gap])
+                        .min_col_width(tile_w)
+                        .max_col_width(tile_w)
+                        .show(ui, |ui| {
+                            for (i, gp) in visible_presets.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(tile_w, tile_h),
+                                    egui::Sense::click(),
+                                );
+                                let steps = 20;
+                                let sw = rect.width() / steps as f32;
+                                for s in 0..steps {
+                                    let frac = s as f32 / (steps - 1) as f32;
+                                    let rgb = match gp.mid {
+                                        Some(m) if frac < 0.5 => {
+                                            lerp_rgb(gp.start, m, frac * 2.0)
+                                        }
+                                        Some(m) => lerp_rgb(m, gp.end, (frac - 0.5) * 2.0),
+                                        None => lerp_rgb(gp.start, gp.end, frac),
+                                    };
+                                    let r = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + s as f32 * sw, rect.top()),
+                                        egui::pos2(
+                                            (rect.left() + (s + 1) as f32 * sw + 0.5)
+                                                .min(rect.right()),
+                                            rect.bottom(),
+                                        ),
+                                    );
+                                    ui.painter().rect_filled(
+                                        r,
+                                        0.0,
+                                        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                    );
+                                }
+
+                                let is_active = fill.use_gradient
+                                    && fill.color_start == gp.start
+                                    && fill.color_mid == gp.mid
+                                    && fill.color_end == gp.end
+                                    && (fill.angle_deg - gp.angle_deg).abs() < 1.0;
+
+                                if is_active {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        1.5,
+                                        egui::Stroke::new(
+                                            2.0_f32,
+                                            egui::Color32::from_rgb(80, 175, 255),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect.shrink(1.5),
+                                        1.0,
+                                        egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        1.5,
+                                        egui::Stroke::new(
+                                            if resp.hovered() { 1.5_f32 } else { 0.8_f32 },
+                                            if resp.hovered() {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                egui::Color32::from_rgb(24, 24, 24)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+
+                                let tip = format!("{} ({:.0}°)", gp.name, gp.angle_deg);
+                                if resp.on_hover_text(tip).clicked() {
+                                    clicked_preset = Some(**gp);
+                                }
+                                if i % cols == cols - 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
                 });
+
+            if let Some(gp) = clicked_preset {
+                let apply_to = |t: &mut TextLayer| {
+                    t.fill.use_gradient = true;
+                    t.fill.color_start = gp.start;
+                    t.fill.color_mid = gp.mid;
+                    t.fill.color_end = gp.end;
+                    t.fill.angle_deg = gp.angle_deg;
+                };
+                if self.sync_all_text_style {
+                    for t in &mut self.project.texts {
+                        apply_to(t);
+                    }
+                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                    apply_to(t);
+                }
+                self.mark_edit(&format!("Gradient: {}", gp.name));
+                self.set_status(format!("Gradient: {} ({:.0}°)", gp.name, gp.angle_deg), false);
+            }
         });
     }
 
@@ -1814,7 +2122,7 @@ impl ThumbnailApp {
                     .add(
                         egui::TextEdit::singleline(&mut self.project.texts[0].text)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Astralis"),
+                            .hint_text("Title"),
                     )
                     .changed()
                 {
@@ -1853,27 +2161,94 @@ impl ThumbnailApp {
                 }
             }
 
-            if self.project.texts[0].glow_enabled {
-                let mut gi = self.project.texts[0].glow_intensity;
-                let mut gr = self.project.texts[0].glow_radius;
+            let target_idx = self.active_text_index();
+            if self.project.texts[target_idx].glow_enabled {
+                let mut gi = self.project.texts[target_idx].glow_intensity;
+                let mut gr = self.project.texts[target_idx].glow_radius;
+                let mut gm = self.project.texts[target_idx].glow_match_text;
+                let mut gc = self.project.texts[target_idx].glow_color;
                 if ui
-                    .add(egui::Slider::new(&mut gi, 0.0..=1.4).text("Glow"))
+                    .add(egui::Slider::new(&mut gi, 0.0..=1.5).text("Glow"))
                     .changed()
                 {
-                    for t in &mut self.project.texts {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.glow_intensity = gi;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                         t.glow_intensity = gi;
                     }
                     self.mark_edit("Text Glow");
                 }
                 if ui
-                    .add(egui::Slider::new(&mut gr, 4.0..=40.0).text("Glow Size"))
+                    .add(egui::Slider::new(&mut gr, 1.0..=40.0).text("Glow Size"))
                     .changed()
                 {
-                    for t in &mut self.project.texts {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.glow_radius = gr;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                         t.glow_radius = gr;
                     }
                     self.mark_edit("Glow Radius");
                 }
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut gm, "Match Text").changed() {
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.glow_match_text = gm;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                            t.glow_match_text = gm;
+                        }
+                        self.mark_edit("Glow Match Text");
+                    }
+                    if !gm {
+                        ui.label(egui::RichText::new("Color:").size(11.5));
+                        if ui.color_edit_button_srgb(&mut gc).changed() {
+                            if self.sync_all_text_style {
+                                for t in &mut self.project.texts {
+                                    t.glow_color = gc;
+                                }
+                            } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                                t.glow_color = gc;
+                            }
+                            self.mark_edit("Glow Color");
+                        }
+                    }
+                });
+            }
+
+            if self.project.texts[target_idx].outline_enabled {
+                let mut ow = self.project.texts[target_idx].outline_width;
+                let mut oc = self.project.texts[target_idx].outline_color;
+                if ui
+                    .add(egui::Slider::new(&mut ow, 1.0..=24.0).text("Outline px"))
+                    .changed()
+                {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.outline_width = ow;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                        t.outline_width = ow;
+                    }
+                    self.mark_edit("Outline Width");
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Outline Color:").size(11.5));
+                    if ui.color_edit_button_srgb(&mut oc).changed() {
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.outline_color = oc;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                            t.outline_color = oc;
+                        }
+                        self.mark_edit("Outline Color");
+                    }
+                });
             }
 
             ui.separator();
@@ -1918,33 +2293,67 @@ impl ThumbnailApp {
                 self.mark_edit("BG Brightness");
             }
             if self.project.frame.enabled {
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.project.frame.rim_blur, 0.0..=16.0)
-                            .text("Border Blur"),
-                    )
-                    .changed()
-                {
-                    self.mark_edit("Border Blur");
+                if self.project.frame.rim_mode == OuterRimMode::LightlyBlurred {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.project.frame.rim_blur, 0.0..=16.0)
+                                .text("Border Blur"),
+                        )
+                        .changed()
+                    {
+                        self.mark_edit("Border Blur");
+                    }
+                }
+                if self.project.frame.rim_mode != OuterRimMode::SolidColor {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.project.frame.rim_brightness, -0.25..=0.45)
+                                .text("Border Bright"),
+                        )
+                        .changed()
+                    {
+                        self.mark_edit("Border Brightness");
+                    }
                 }
                 if ui
-                    .add(
-                        egui::Slider::new(&mut self.project.frame.rim_brightness, -0.25..=0.45)
-                            .text("Border Bright"),
-                    )
+                    .checkbox(&mut self.project.frame.lock_margin, "Lock Margin")
                     .changed()
                 {
-                    self.mark_edit("Border Brightness");
+                    if self.project.frame.lock_margin {
+                        self.project.frame.margin_y = (self.project.frame.margin_x * 0.94).round();
+                    }
+                    self.mark_edit("Lock Margin");
                 }
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.project.frame.margin_x, 4.0..=85.0)
-                            .text("Border Size"),
-                    )
-                    .changed()
-                {
-                    self.project.frame.margin_y = (self.project.frame.margin_x * 0.94).round();
-                    self.mark_edit("Border Width");
+                if self.project.frame.lock_margin {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.project.frame.margin_x, 4.0..=85.0)
+                                .text("Border Size"),
+                        )
+                        .changed()
+                    {
+                        self.project.frame.margin_y = (self.project.frame.margin_x * 0.94).round();
+                        self.mark_edit("Border Width");
+                    }
+                } else {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.project.frame.margin_x, 4.0..=85.0)
+                                .text("Margin X"),
+                        )
+                        .changed()
+                    {
+                        self.mark_edit("Border Margin X");
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.project.frame.margin_y, 4.0..=85.0)
+                                .text("Margin Y"),
+                        )
+                        .changed()
+                    {
+                        self.mark_edit("Border Margin Y");
+                    }
                 }
                 if ui
                     .add(
@@ -1973,6 +2382,24 @@ impl ThumbnailApp {
                 {
                     self.mark_edit("Frame Shadow");
                 }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Frame Color:").size(11.5));
+                    if ui
+                        .color_edit_button_srgb(&mut self.project.frame.border_color)
+                        .changed()
+                    {
+                        self.mark_edit("Frame Color");
+                    }
+                    if self.project.frame.rim_mode == OuterRimMode::SolidColor {
+                        ui.label(egui::RichText::new("Rim:").size(11.5));
+                        if ui
+                            .color_edit_button_srgb(&mut self.project.frame.rim_solid_color)
+                            .changed()
+                        {
+                            self.mark_edit("Rim Color");
+                        }
+                    }
+                });
             }
 
             // Selected Overlay quick 3D controls if an overlay is selected in Layers!
@@ -2039,22 +2466,30 @@ impl ThumbnailApp {
                         )
                         .changed();
 
-                    let mut sop = self.project.texts[0].shadow_opacity;
+                    let mut sop = self.project.texts[target_idx].shadow_opacity;
                     if ui
                         .add(egui::Slider::new(&mut sop, 0.0..=1.0).text("Shadow Alpha"))
                         .changed()
                     {
-                        for t in &mut self.project.texts {
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.shadow_opacity = sop;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                             t.shadow_opacity = sop;
                         }
                         c = true;
                     }
-                    let mut rot = self.project.texts[0].rotation_deg;
+                    let mut rot = self.project.texts[target_idx].rotation_deg;
                     if ui
                         .add(egui::Slider::new(&mut rot, -25.0..=25.0).text("Text Angle °"))
                         .changed()
                     {
-                        for t in &mut self.project.texts {
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.rotation_deg = rot;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                             t.rotation_deg = rot;
                         }
                         c = true;
@@ -2186,39 +2621,92 @@ impl ThumbnailApp {
         });
     }
 
-    /// Paint.NET Classic "History" Window (Live Undo / Redo list!)
+    /// Paint.NET Classic "History" Window (Clickable Undo / Redo list!)
     fn ui_pdn_history_window(&mut self, ui: &mut egui::Ui) {
+        enum HistoryJump {
+            Initial,
+            UndoTo(usize),
+            RedoSteps(usize),
+        }
+
         pdn_utility_box(ui, "History", |ui| {
+            let mut jump: Option<HistoryJump> = None;
+
             egui::ScrollArea::vertical()
                 .max_height(110.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("  • Initial State")
-                            .size(11.5)
-                            .color(egui::Color32::from_rgb(160, 165, 175)),
-                    );
                     let undo_len = self.undo_stack.len();
+                    let at_initial = undo_len == 0;
+                    let init_rt = egui::RichText::new("  • Initial State")
+                        .size(11.5)
+                        .color(if at_initial {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_rgb(175, 180, 190)
+                        });
+                    if ui.selectable_label(at_initial, init_rt).clicked() {
+                        jump = Some(HistoryJump::Initial);
+                    }
+
                     for (i, entry) in self.undo_stack.iter().enumerate() {
-                        let is_current = i + 1 == undo_len && self.redo_stack.is_empty();
+                        let is_current = i + 1 == undo_len;
                         let txt = format!("  > {}", entry.label);
                         let rt = egui::RichText::new(txt).size(11.5).color(if is_current {
                             egui::Color32::WHITE
                         } else {
                             egui::Color32::from_rgb(205, 210, 218)
                         });
-                        let _ = ui.selectable_label(is_current, rt);
+                        if ui.selectable_label(is_current, rt).clicked() {
+                            jump = Some(HistoryJump::UndoTo(i));
+                        }
                     }
-                    // Show redo items grayed out (just like Paint.NET!)
-                    for entry in self.redo_stack.iter().rev() {
-                        ui.label(
-                            egui::RichText::new(format!("  - {}", entry.label))
-                                .size(11.5)
-                                .italics()
-                                .color(egui::Color32::from_rgb(115, 118, 126)),
-                        );
+
+                    // Show redo items grayed out & clickable to fast-forward (just like Paint.NET!)
+                    for (r, entry) in self.redo_stack.iter().rev().enumerate() {
+                        let rt = egui::RichText::new(format!("  - {}", entry.label))
+                            .size(11.5)
+                            .italics()
+                            .color(egui::Color32::from_rgb(125, 130, 140));
+                        if ui.selectable_label(false, rt).clicked() {
+                            jump = Some(HistoryJump::RedoSteps(r + 1));
+                        }
                     }
                 });
+
+            if let Some(action) = jump {
+                match action {
+                    HistoryJump::Initial => {
+                        if self.project != self.committed_project {
+                            self.undo();
+                        }
+                        while !self.undo_stack.is_empty() {
+                            self.undo();
+                        }
+                        self.set_status("Jumped to Initial State", false);
+                    }
+                    HistoryJump::UndoTo(target_idx) => {
+                        if self.project != self.committed_project {
+                            self.undo();
+                        }
+                        let target_len = target_idx + 1;
+                        while self.undo_stack.len() > target_len {
+                            self.undo();
+                        }
+                        if let Some(cur) = self.undo_stack.last() {
+                            self.set_status(format!("History: {}", cur.label), false);
+                        }
+                    }
+                    HistoryJump::RedoSteps(steps) => {
+                        for _ in 0..steps {
+                            self.redo();
+                        }
+                        if let Some(cur) = self.undo_stack.last() {
+                            self.set_status(format!("History: {}", cur.label), false);
+                        }
+                    }
+                }
+            }
 
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -2601,8 +3089,16 @@ impl ThumbnailApp {
             self.save_current_project(ctx, false);
         }
         if action_open_bg {
-            self.new_blank_project();
-            self.open_background_dialog();
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter(
+                    "Images & Paint.NET",
+                    &["png", "jpg", "jpeg", "webp", "bmp", "pdn"],
+                )
+                .pick_file()
+            {
+                self.new_blank_project();
+                self.load_background_path(&p);
+            }
         }
         if let Some(dir) = action_open {
             self.load_saved_project(&dir);
@@ -2718,7 +3214,7 @@ impl ThumbnailApp {
         let avail = ui.available_size();
         let (full_rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 
-        // Ctrl + Mouse Wheel zooms cleanly just like Paint.NET!
+        // Ctrl + Mouse Wheel zooms canvas; plain Scroll resizes selected layer!
         if response.hovered() {
             let (ctrl, scroll_y) = ui.input(|i| {
                 (
@@ -2726,10 +3222,34 @@ impl ThumbnailApp {
                     i.smooth_scroll_delta.y,
                 )
             });
-            if ctrl && scroll_y.abs() > 0.5 {
-                self.zoom_fit = false;
-                let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                self.zoom_level = (self.zoom_level * factor).clamp(0.25, 3.0);
+            if scroll_y.abs() > 0.5 {
+                if ctrl {
+                    self.zoom_fit = false;
+                    let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    self.zoom_level = (self.zoom_level * factor).clamp(0.25, 3.0);
+                } else {
+                    let delta_units = (scroll_y / 50.0).clamp(-3.0, 3.0);
+                    match self.selected_layer {
+                        SelectedLayerKind::Title => {
+                            let t = &mut self.project.texts[0];
+                            t.font_size = (t.font_size + delta_units * 10.0).clamp(60.0, 460.0);
+                            self.mark_edit("Resize Title");
+                        }
+                        SelectedLayerKind::Subtitle => {
+                            if let Some(t) = self.project.texts.get_mut(1) {
+                                t.font_size = (t.font_size + delta_units * 7.0).clamp(36.0, 220.0);
+                                self.mark_edit("Resize Subtitle");
+                            }
+                        }
+                        SelectedLayerKind::Overlay(idx) => {
+                            if let Some(ov) = self.project.overlays.get_mut(idx) {
+                                ov.scale = (ov.scale + delta_units * 0.04).clamp(0.08, 1.5);
+                                self.mark_edit("Resize Overlay");
+                            }
+                        }
+                        SelectedLayerKind::Background | SelectedLayerKind::BorderFrame => {}
+                    }
+                }
             }
             // Middle-mouse drag pans zoomed canvas
             if ui.input(|i| i.pointer.middle_down()) {
@@ -2842,11 +3362,43 @@ impl ThumbnailApp {
 
         match self.canvas_tool {
             CanvasTool::MoveLayers | CanvasTool::TextTool => {
+                // Clicking with TextTool moves the selected Title/Subtitle directly to clicked position (with center snapping)
+                if self.canvas_tool == CanvasTool::TextTool && response.clicked() {
+                    if let Some(pos) = pointer_pos {
+                        if img_rect.contains(pos) {
+                            let (mut nx, mut ny) = to_norm(pos);
+                            if (nx - 0.5).abs() < 0.015 {
+                                nx = 0.5;
+                            }
+                            if (ny - 0.5).abs() < 0.015 {
+                                ny = 0.5;
+                            }
+                            let idx = self.active_text_index();
+                            if let Some(t) = self.project.texts.get_mut(idx) {
+                                t.x = nx;
+                                t.y = ny;
+                                self.mark_edit("Place Text");
+                            }
+                        }
+                    }
+                }
+
                 if response.drag_started() {
                     if let Some(pos) = pointer_pos {
                         if img_rect.contains(pos) {
                             let (nx, ny) = to_norm(pos);
-                            if let Some(hit) = self
+                            if self.canvas_tool == CanvasTool::MoveLayers
+                                && self.selected_layer == SelectedLayerKind::Background
+                            {
+                                self.drag_state = Some(DragState {
+                                    target: DragTarget::Background,
+                                    start_mouse_norm: (nx, ny),
+                                    start_pos: (
+                                        self.project.grade.bg_pan_x,
+                                        self.project.grade.bg_pan_y,
+                                    ),
+                                });
+                            } else if let Some(hit) = self
                                 .layer_bounds
                                 .iter()
                                 .rev()
@@ -2869,8 +3421,7 @@ impl ThumbnailApp {
                                         };
                                         let t = &self.project.texts[idx];
                                         self.drag_state = Some(DragState {
-                                            id: hit.id,
-                                            is_text: true,
+                                            target: DragTarget::Text(hit.id),
                                             start_mouse_norm: (nx, ny),
                                             start_pos: (t.x, t.y),
                                         });
@@ -2881,8 +3432,7 @@ impl ThumbnailApp {
                                     self.selected_layer = SelectedLayerKind::Overlay(idx);
                                     let o = &self.project.overlays[idx];
                                     self.drag_state = Some(DragState {
-                                        id: hit.id,
-                                        is_text: false,
+                                        target: DragTarget::Overlay(hit.id),
                                         start_mouse_norm: (nx, ny),
                                         start_pos: (o.x, o.y),
                                     });
@@ -2895,32 +3445,65 @@ impl ThumbnailApp {
                 if response.dragged() {
                     if let (Some(ds), Some(pos)) = (self.drag_state, pointer_pos) {
                         let (nx, ny) = to_norm(pos);
-                        let mut tx =
-                            (ds.start_pos.0 + (nx - ds.start_mouse_norm.0)).clamp(0.0, 1.0);
-                        let mut ty =
-                            (ds.start_pos.1 + (ny - ds.start_mouse_norm.1)).clamp(0.0, 1.0);
-
-                        self.snap_guide_x = (tx - 0.5).abs() < 0.012;
-                        self.snap_guide_y = (ty - 0.5).abs() < 0.012;
-                        if self.snap_guide_x {
-                            tx = 0.5;
-                        }
-                        if self.snap_guide_y {
-                            ty = 0.5;
-                        }
-
-                        if ds.is_text {
-                            if let Some(t) = self.project.texts.iter_mut().find(|t| t.id == ds.id) {
-                                t.x = tx;
-                                t.y = ty;
-                                self.mark_edit("Move Text");
+                        match ds.target {
+                            DragTarget::Background => {
+                                let mut px = (ds.start_pos.0 + (nx - ds.start_mouse_norm.0))
+                                    .clamp(-0.5, 0.5);
+                                let mut py = (ds.start_pos.1 + (ny - ds.start_mouse_norm.1))
+                                    .clamp(-0.5, 0.5);
+                                self.snap_guide_x = px.abs() < 0.012;
+                                self.snap_guide_y = py.abs() < 0.012;
+                                if self.snap_guide_x {
+                                    px = 0.0;
+                                }
+                                if self.snap_guide_y {
+                                    py = 0.0;
+                                }
+                                self.project.grade.bg_pan_x = px;
+                                self.project.grade.bg_pan_y = py;
+                                self.mark_edit("Pan Background");
                             }
-                        } else if let Some(o) =
-                            self.project.overlays.iter_mut().find(|o| o.id == ds.id)
-                        {
-                            o.x = tx;
-                            o.y = ty;
-                            self.mark_edit("Move Overlay");
+                            DragTarget::Text(id) => {
+                                let mut tx = (ds.start_pos.0 + (nx - ds.start_mouse_norm.0))
+                                    .clamp(0.0, 1.0);
+                                let mut ty = (ds.start_pos.1 + (ny - ds.start_mouse_norm.1))
+                                    .clamp(0.0, 1.0);
+                                self.snap_guide_x = (tx - 0.5).abs() < 0.012;
+                                self.snap_guide_y = (ty - 0.5).abs() < 0.012;
+                                if self.snap_guide_x {
+                                    tx = 0.5;
+                                }
+                                if self.snap_guide_y {
+                                    ty = 0.5;
+                                }
+                                if let Some(t) = self.project.texts.iter_mut().find(|t| t.id == id)
+                                {
+                                    t.x = tx;
+                                    t.y = ty;
+                                    self.mark_edit("Move Text");
+                                }
+                            }
+                            DragTarget::Overlay(id) => {
+                                let mut tx = (ds.start_pos.0 + (nx - ds.start_mouse_norm.0))
+                                    .clamp(0.0, 1.0);
+                                let mut ty = (ds.start_pos.1 + (ny - ds.start_mouse_norm.1))
+                                    .clamp(0.0, 1.0);
+                                self.snap_guide_x = (tx - 0.5).abs() < 0.012;
+                                self.snap_guide_y = (ty - 0.5).abs() < 0.012;
+                                if self.snap_guide_x {
+                                    tx = 0.5;
+                                }
+                                if self.snap_guide_y {
+                                    ty = 0.5;
+                                }
+                                if let Some(o) =
+                                    self.project.overlays.iter_mut().find(|o| o.id == id)
+                                {
+                                    o.x = tx;
+                                    o.y = ty;
+                                    self.mark_edit("Move Overlay");
+                                }
+                            }
                         }
                     }
                 }

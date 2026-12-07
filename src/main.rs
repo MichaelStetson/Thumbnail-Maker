@@ -220,8 +220,9 @@ Options:
   --bg <path>             Background image (PNG, JPG, WebP, BMP, or PDN)
   --title <text>          Main title text
   --subtitle <text>       Subtitle text (pass "" to hide)
-  --preset <name>         Style preset: pink_blue, cyan_ice, astralis_review, astralis_neon,
-                          raven, flux, gothaj, exhibition
+  --preset <name>         Style preset: pink_blue, cyan_purple, pastel_pink, neon_tri,
+                          diag_cyan_pink, indigo_mint, purple_cyan, chrome_right,
+                          sunset_fire, emerald_ice
   --project <preset.json> Load full saved JSON preset
   --zoom-blur <0..100>    Override Zoom Blur amount
   --radial-blur <0..25>   Override Radial Spin Blur degrees
