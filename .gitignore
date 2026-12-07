@@ -4,3 +4,5 @@
 *.jpg
 *.jpeg
 !assets/icon_256.png
+!docs/*.png
+!docs/*.jpg
