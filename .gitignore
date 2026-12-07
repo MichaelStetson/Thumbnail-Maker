@@ -1,0 +1,6 @@
+/target
+.cargo/
+*.png
+*.jpg
+*.jpeg
+!assets/icon_256.png
