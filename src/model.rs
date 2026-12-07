@@ -195,6 +195,58 @@ impl Default for FrameSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlendMode {
+    Normal,
+    Additive,
+    Screen,
+    Multiply,
+    Overlay,
+}
+
+impl Default for BlendMode {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl BlendMode {
+    pub const ALL: &'static [BlendMode] = &[
+        Self::Normal,
+        Self::Additive,
+        Self::Screen,
+        Self::Multiply,
+        Self::Overlay,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Additive => "Additive (Glow)",
+            Self::Screen => "Screen",
+            Self::Multiply => "Multiply",
+            Self::Overlay => "Overlay",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::Additive => "Add",
+            Self::Screen => "Scr",
+            Self::Multiply => "Mul",
+            Self::Overlay => "Ovl",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayerRef {
+    Text(u64),
+    Overlay(u64),
+    BorderFrame,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
     Left,
@@ -277,6 +329,8 @@ pub struct TextLayer {
     #[serde(default)]
     pub fill: GradientFill,
     pub opacity: f32,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
     // Drop shadow (Paint.NET Drop Shadow plugin equivalent)
     pub shadow_enabled: bool,
     pub shadow_color: [u8; 3],
@@ -322,6 +376,7 @@ impl TextLayer {
                 angle_deg: 0.0,
             },
             opacity: 1.0,
+            blend_mode: BlendMode::Normal,
             shadow_enabled: true,
             shadow_color: [0, 0, 0],
             shadow_offset_x: 0.0,
@@ -361,6 +416,7 @@ impl TextLayer {
                 angle_deg: 0.0,
             },
             opacity: 1.0,
+            blend_mode: BlendMode::Normal,
             shadow_enabled: true,
             shadow_color: [0, 0, 0],
             shadow_offset_x: 0.0,
@@ -393,6 +449,8 @@ pub struct OverlayLayer {
     pub scale: f32,
     pub opacity: f32,
     #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
     pub rotation_deg: f32,
     /// 3D perspective horizontal tilt (-45..45 deg).
     #[serde(default)]
@@ -419,6 +477,7 @@ impl OverlayLayer {
             y: 0.54,
             scale: 0.68,
             opacity: 1.0,
+            blend_mode: BlendMode::Normal,
             rotation_deg: 0.0,
             tilt_yaw_deg: 22.0,
             tilt_pitch_deg: 0.0,
@@ -447,6 +506,10 @@ pub struct MaskBrushStroke {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThumbnailProject {
     pub resolution: ResolutionPreset,
+    #[serde(default = "default_true")]
+    pub bg_visible: bool,
+    #[serde(default = "default_bg_solid")]
+    pub bg_solid_color: [u8; 3],
     #[serde(default)]
     pub blur: BlurSettings,
     #[serde(default)]
@@ -457,11 +520,22 @@ pub struct ThumbnailProject {
     pub texts: Vec<TextLayer>,
     #[serde(default)]
     pub overlays: Vec<OverlayLayer>,
+    /// True bottom-to-top compositing order (displayed top-to-bottom in the Layers panel).
+    #[serde(default)]
+    pub layer_order: Vec<LayerRef>,
     /// Hand-painted sharp cutout strokes (lets you keep sword/player sharp over blurred BG).
     #[serde(default)]
     pub sharp_strokes: Vec<MaskBrushStroke>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bg_solid() -> [u8; 3] {
+    [18, 20, 26]
 }
 
 fn default_next_id() -> u64 {
@@ -472,6 +546,8 @@ impl ThumbnailProject {
     pub fn new_default(default_font: String) -> Self {
         Self {
             resolution: ResolutionPreset::Hd1080,
+            bg_visible: true,
+            bg_solid_color: default_bg_solid(),
             blur: BlurSettings::default(),
             grade: ColorGradeSettings::default(),
             frame: FrameSettings::default(),
@@ -480,15 +556,219 @@ impl ThumbnailProject {
                 TextLayer::default_subtitle(2, default_font),
             ],
             overlays: Vec::new(),
+            layer_order: vec![LayerRef::BorderFrame, LayerRef::Text(2), LayerRef::Text(1)],
             sharp_strokes: Vec::new(),
             next_id: 3,
         }
     }
 
     pub fn alloc_id(&mut self) -> u64 {
+        let max_existing = self
+            .texts
+            .iter()
+            .map(|t| t.id)
+            .chain(self.overlays.iter().map(|o| o.id))
+            .max()
+            .unwrap_or(0);
+        if self.next_id <= max_existing {
+            self.next_id = max_existing + 1;
+        }
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// Returns a clean, deduplicated bottom-to-top layer order.
+    /// Automatically migrates legacy projects (whose `layer_order` is empty) in exact legacy z-order.
+    pub fn resolved_layer_order(&self) -> Vec<LayerRef> {
+        let mut out: Vec<LayerRef> = Vec::with_capacity(self.texts.len() + self.overlays.len() + 1);
+        let push_unique = |vec: &mut Vec<LayerRef>, r: LayerRef| {
+            if !vec.contains(&r) {
+                vec.push(r);
+            }
+        };
+
+        if self.layer_order.is_empty() {
+            // Exact legacy order: BorderFrame -> overlays behind text -> texts (subtitle below title) -> overlays above text
+            push_unique(&mut out, LayerRef::BorderFrame);
+            for ov in &self.overlays {
+                if !ov.above_text {
+                    push_unique(&mut out, LayerRef::Overlay(ov.id));
+                }
+            }
+            for t in self.texts.iter().rev() {
+                push_unique(&mut out, LayerRef::Text(t.id));
+            }
+            for ov in &self.overlays {
+                if ov.above_text {
+                    push_unique(&mut out, LayerRef::Overlay(ov.id));
+                }
+            }
+            return out;
+        }
+
+        // Keep existing valid entries in order
+        for &r in &self.layer_order {
+            let valid = match r {
+                LayerRef::BorderFrame => true,
+                LayerRef::Text(id) => self.texts.iter().any(|t| t.id == id),
+                LayerRef::Overlay(id) => self.overlays.iter().any(|o| o.id == id),
+            };
+            if valid {
+                push_unique(&mut out, r);
+            }
+        }
+
+        // Ensure BorderFrame and any newly added texts/overlays are always present
+        if !out.contains(&LayerRef::BorderFrame) {
+            out.insert(0, LayerRef::BorderFrame);
+        }
+        for ov in &self.overlays {
+            push_unique(&mut out, LayerRef::Overlay(ov.id));
+        }
+        for t in &self.texts {
+            push_unique(&mut out, LayerRef::Text(t.id));
+        }
+        out
+    }
+
+    pub fn sync_layer_order(&mut self) {
+        self.layer_order = self.resolved_layer_order();
+    }
+
+    pub fn insert_layer_above(&mut self, new_ref: LayerRef, after: Option<LayerRef>) {
+        self.sync_layer_order();
+        self.layer_order.retain(|&r| r != new_ref);
+        if let Some(target) = after {
+            if let Some(pos) = self.layer_order.iter().position(|&r| r == target) {
+                self.layer_order.insert(pos + 1, new_ref);
+                return;
+            }
+        }
+        self.layer_order.push(new_ref);
+    }
+
+    pub fn add_text_layer(&mut self, font_name: String, after: Option<LayerRef>) -> u64 {
+        let id = self.alloc_id();
+        let num = self.texts.len() + 1;
+        let mut layer = TextLayer::default_title(id, font_name);
+        if let Some(base) = self.texts.first() {
+            layer.font_name = base.font_name.clone();
+            layer.fill = base.fill.clone();
+            layer.glow_enabled = base.glow_enabled;
+            layer.glow_match_text = base.glow_match_text;
+            layer.glow_color = base.glow_color;
+            layer.glow_radius = base.glow_radius;
+            layer.glow_intensity = base.glow_intensity;
+            layer.shadow_enabled = base.shadow_enabled;
+            layer.shadow_opacity = base.shadow_opacity;
+            layer.outline_enabled = base.outline_enabled;
+            layer.outline_width = base.outline_width;
+            layer.outline_color = base.outline_color;
+        }
+        layer.name = format!("Text {num}");
+        layer.text = format!("Text {num}");
+        layer.font_size = 140.0;
+        layer.y = (0.30 + ((num % 4) as f32) * 0.14).clamp(0.18, 0.84);
+        self.texts.push(layer);
+        self.insert_layer_above(LayerRef::Text(id), after);
+        id
+    }
+
+    pub fn duplicate_layer(&mut self, target: LayerRef) -> Option<LayerRef> {
+        match target {
+            LayerRef::Text(id) => {
+                let src = self.texts.iter().find(|t| t.id == id)?.clone();
+                let new_id = self.alloc_id();
+                let mut copy = src;
+                copy.id = new_id;
+                copy.name = format!("{} Copy", copy.name);
+                copy.visible = true;
+                copy.x = (copy.x + 0.03).clamp(0.05, 0.95);
+                copy.y = (copy.y + 0.04).clamp(0.05, 0.95);
+                self.texts.push(copy);
+                let new_ref = LayerRef::Text(new_id);
+                self.insert_layer_above(new_ref, Some(target));
+                Some(new_ref)
+            }
+            LayerRef::Overlay(id) => {
+                let src = self.overlays.iter().find(|o| o.id == id)?.clone();
+                let new_id = self.alloc_id();
+                let mut copy = src;
+                copy.id = new_id;
+                copy.name = format!("{} Copy", copy.name);
+                copy.visible = true;
+                copy.x = (copy.x + 0.04).clamp(0.05, 0.95);
+                copy.y = (copy.y + 0.04).clamp(0.05, 0.95);
+                self.overlays.push(copy);
+                let new_ref = LayerRef::Overlay(new_id);
+                self.insert_layer_above(new_ref, Some(target));
+                Some(new_ref)
+            }
+            LayerRef::BorderFrame => None,
+        }
+    }
+
+    pub fn delete_layer(&mut self, target: LayerRef) -> bool {
+        match target {
+            LayerRef::Text(id) => {
+                let before = self.texts.len();
+                self.texts.retain(|t| t.id != id);
+                if self.texts.len() != before {
+                    self.layer_order.retain(|&r| r != target);
+                    return true;
+                }
+                false
+            }
+            LayerRef::Overlay(id) => {
+                let before = self.overlays.len();
+                self.overlays.retain(|o| o.id != id);
+                if self.overlays.len() != before {
+                    self.layer_order.retain(|&r| r != target);
+                    return true;
+                }
+                false
+            }
+            LayerRef::BorderFrame => false,
+        }
+    }
+
+    pub fn move_layer_up(&mut self, target: LayerRef) -> bool {
+        self.sync_layer_order();
+        if let Some(pos) = self.layer_order.iter().position(|&r| r == target) {
+            if pos + 1 < self.layer_order.len() {
+                self.layer_order.swap(pos, pos + 1);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn move_layer_down(&mut self, target: LayerRef) -> bool {
+        self.sync_layer_order();
+        if let Some(pos) = self.layer_order.iter().position(|&r| r == target) {
+            if pos > 0 {
+                self.layer_order.swap(pos, pos - 1);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn can_move_up(&self, target: LayerRef) -> bool {
+        let order = self.resolved_layer_order();
+        order
+            .iter()
+            .position(|&r| r == target)
+            .map_or(false, |pos| pos + 1 < order.len())
+    }
+
+    pub fn can_move_down(&self, target: LayerRef) -> bool {
+        let order = self.resolved_layer_order();
+        order
+            .iter()
+            .position(|&r| r == target)
+            .map_or(false, |pos| pos > 0)
     }
 }
 

@@ -1,7 +1,8 @@
 use crate::fonts::FontLibrary;
 use crate::model::{
-    apply_style_preset, lerp_rgb, GradientCategory, GradientPreset, MaskBrushStroke, OuterRimMode,
-    OverlayLayer, ResolutionPreset, TextLayer, ThumbnailProject, GRADIENT_PRESETS,
+    apply_style_preset, lerp_rgb, BlendMode, GradientCategory, GradientPreset, LayerRef,
+    MaskBrushStroke, OuterRimMode, OverlayLayer, ResolutionPreset, TextAlign, TextLayer,
+    ThumbnailProject, GRADIENT_PRESETS,
 };
 use crate::pdn::load_background_image;
 use crate::projects::{self, ProjectSummary};
@@ -39,11 +40,10 @@ impl CanvasTool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectedLayerKind {
-    Title,
-    Subtitle,
+    Text(u64),
+    Overlay(u64),
     BorderFrame,
     Background,
-    Overlay(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +91,8 @@ pub struct ThumbnailApp {
     last_render_ms: f32,
 
     selected_layer: SelectedLayerKind,
+    renaming_layer: Option<LayerRef>,
+    layer_rename_buf: String,
     font_search: String,
     gradient_cat_filter: Option<GradientCategory>,
     sync_all_text_style: bool,
@@ -162,7 +164,9 @@ impl ThumbnailApp {
             dirty: true,
             needs_hq_refine: false,
             last_render_ms: 0.0,
-            selected_layer: SelectedLayerKind::Title,
+            selected_layer: SelectedLayerKind::Text(1),
+            renaming_layer: None,
+            layer_rename_buf: String::new(),
             font_search: String::new(),
             gradient_cat_filter: None,
             sync_all_text_style: true,
@@ -281,6 +285,8 @@ impl ThumbnailApp {
             });
             self.project = prev.project.clone();
             self.committed_project = prev.project;
+            self.project.sync_layer_order();
+            self.ensure_valid_selection();
             self.last_edit_time = None;
             self.dirty = true;
             self.set_status(format!("Undo: {}", prev.label), false);
@@ -297,6 +303,8 @@ impl ThumbnailApp {
             });
             self.project = next.project.clone();
             self.committed_project = next.project;
+            self.project.sync_layer_order();
+            self.ensure_valid_selection();
             self.last_edit_time = None;
             self.dirty = true;
             self.set_status(format!("Redo: {}", next.label), false);
@@ -375,11 +383,11 @@ impl ThumbnailApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Overlay")
                     .to_string();
-                self.project
-                    .overlays
-                    .push(OverlayLayer::new(id, name.clone(), path_str));
-                let idx = self.project.overlays.len() - 1;
-                self.selected_layer = SelectedLayerKind::Overlay(idx);
+                let ov = OverlayLayer::new(id, name.clone(), path_str);
+                let after = self.selected_layer_ref();
+                self.project.overlays.push(ov);
+                self.project.insert_layer_above(LayerRef::Overlay(id), after);
+                self.selected_layer = SelectedLayerKind::Overlay(id);
                 self.commit_history_now(Some(&format!("Add Overlay ({name})")));
                 self.dirty = true;
                 self.set_status("Added overlay layer — drag on canvas to move", false);
@@ -411,6 +419,8 @@ impl ThumbnailApp {
         self.project.texts[1].text = t1;
         self.project.texts[1].visible = t1_vis;
         self.project.texts[0].y = if t1_vis { 0.47 } else { 0.50 };
+        self.project.sync_layer_order();
+        self.selected_layer = SelectedLayerKind::Text(1);
         self.commit_history_now(Some("Reset Style"));
         self.dirty = true;
         self.set_status("Reset to default Paint.NET thumbnail style (Ctrl+R)", false);
@@ -443,10 +453,57 @@ impl ThumbnailApp {
         (pw, ph)
     }
 
-    fn active_text_index(&self) -> usize {
+    fn selected_layer_ref(&self) -> Option<LayerRef> {
         match self.selected_layer {
-            SelectedLayerKind::Subtitle if self.project.texts.len() > 1 => 1,
-            _ => 0,
+            SelectedLayerKind::Text(id) => Some(LayerRef::Text(id)),
+            SelectedLayerKind::Overlay(id) => Some(LayerRef::Overlay(id)),
+            SelectedLayerKind::BorderFrame => Some(LayerRef::BorderFrame),
+            SelectedLayerKind::Background => None,
+        }
+    }
+
+    fn active_text_index(&self) -> Option<usize> {
+        if let SelectedLayerKind::Text(id) = self.selected_layer {
+            if let Some(pos) = self.project.texts.iter().position(|t| t.id == id) {
+                return Some(pos);
+            }
+        }
+        if !self.project.texts.is_empty() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn ensure_valid_selection(&mut self) {
+        let valid = match self.selected_layer {
+            SelectedLayerKind::Text(id) => self.project.texts.iter().any(|t| t.id == id),
+            SelectedLayerKind::Overlay(id) => self.project.overlays.iter().any(|o| o.id == id),
+            SelectedLayerKind::BorderFrame | SelectedLayerKind::Background => true,
+        };
+        if !valid {
+            if let Some(t) = self.project.texts.first() {
+                self.selected_layer = SelectedLayerKind::Text(t.id);
+            } else if let Some(o) = self.project.overlays.first() {
+                self.selected_layer = SelectedLayerKind::Overlay(o.id);
+            } else {
+                self.selected_layer = SelectedLayerKind::BorderFrame;
+            }
+        }
+    }
+
+    fn center_text_layers(&mut self) {
+        if self.project.texts.is_empty() {
+            return;
+        }
+        if self.project.texts.len() == 2 && self.project.texts[1].visible {
+            self.project.texts[0].x = 0.5;
+            self.project.texts[0].y = 0.47;
+            self.project.texts[1].x = 0.5;
+            self.project.texts[1].y = 0.65;
+        } else if let Some(idx) = self.active_text_index() {
+            self.project.texts[idx].x = 0.5;
+            self.project.texts[idx].y = 0.50;
         }
     }
 
@@ -833,6 +890,9 @@ impl ThumbnailApp {
         self.commit_history_now(None);
         let font = self.fonts.default_font_name.clone();
         self.project = ThumbnailProject::new_default(font);
+        self.project.sync_layer_order();
+        self.selected_layer = SelectedLayerKind::Text(1);
+        self.renaming_layer = None;
         self.committed_project = self.project.clone();
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -855,6 +915,9 @@ impl ThumbnailApp {
         match projects::load_project(dir) {
             Ok((meta, proj, bg)) => {
                 self.project = proj;
+                self.project.sync_layer_order();
+                self.ensure_valid_selection();
+                self.renaming_layer = None;
                 self.committed_project = self.project.clone();
                 self.undo_stack.clear();
                 self.redo_stack.clear();
@@ -888,6 +951,7 @@ impl ThumbnailApp {
             self.canvas_tool = CanvasTool::MoveLayers;
             self.show_shortcuts_modal = false;
             self.renaming_project_id = None;
+            self.renaming_layer = None;
         }
 
         let (ctrl, shift) =
@@ -1050,31 +1114,48 @@ impl ThumbnailApp {
                 return;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::G)) {
-                let next = !self.project.texts[0].glow_enabled;
-                for t in &mut self.project.texts {
-                    t.glow_enabled = next;
+                if let Some(tidx) = self.active_text_index() {
+                    let next = !self.project.texts[tidx].glow_enabled;
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.glow_enabled = next;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(tidx) {
+                        t.glow_enabled = next;
+                    }
+                    self.commit_history_now(Some("Toggle Glow"));
+                    self.dirty = true;
+                    self.set_status(
+                        if next {
+                            "Text Glow: ON (Ctrl+G)"
+                        } else {
+                            "Text Glow: OFF (Ctrl+G)"
+                        },
+                        false,
+                    );
                 }
-                self.commit_history_now(Some("Toggle Glow"));
-                self.dirty = true;
-                self.set_status(
-                    if next {
-                        "Text Glow: ON (Ctrl+G)"
-                    } else {
-                        "Text Glow: OFF (Ctrl+G)"
-                    },
-                    false,
-                );
                 return;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::D)) {
-                let has_sub = self.project.texts[1].visible;
-                self.project.texts[0].x = 0.5;
-                self.project.texts[0].y = if has_sub { 0.47 } else { 0.50 };
-                self.project.texts[1].x = 0.5;
-                self.project.texts[1].y = 0.65;
+                self.center_text_layers();
                 self.commit_history_now(Some("Center Text"));
                 self.dirty = true;
                 self.set_status("Centered text (Ctrl+D)", false);
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::J)) {
+                if let Some(lref) = self.selected_layer_ref() {
+                    if let Some(new_ref) = self.project.duplicate_layer(lref) {
+                        self.selected_layer = match new_ref {
+                            LayerRef::Text(id) => SelectedLayerKind::Text(id),
+                            LayerRef::Overlay(id) => SelectedLayerKind::Overlay(id),
+                            LayerRef::BorderFrame => SelectedLayerKind::BorderFrame,
+                        };
+                        self.commit_history_now(Some("Duplicate Layer"));
+                        self.dirty = true;
+                        self.set_status("Duplicated layer (Ctrl+J)", false);
+                    }
+                }
                 return;
             }
 
@@ -1382,11 +1463,7 @@ impl ThumbnailApp {
                 }
                 ui.separator();
                 if menu_item(ui, "Center Text", "Ctrl+D") {
-                    let has_sub = self.project.texts[1].visible;
-                    self.project.texts[0].x = 0.5;
-                    self.project.texts[0].y = if has_sub { 0.47 } else { 0.50 };
-                    self.project.texts[1].x = 0.5;
-                    self.project.texts[1].y = 0.65;
+                    self.center_text_layers();
                     self.commit_history_now(Some("Center Text"));
                     self.dirty = true;
                     ui.close_menu();
@@ -1449,12 +1526,18 @@ impl ThumbnailApp {
                     ui.close_menu();
                 }
                 if menu_item(ui, "Toggle Text Glow", "Ctrl+G") {
-                    let next = !self.project.texts[0].glow_enabled;
-                    for t in &mut self.project.texts {
-                        t.glow_enabled = next;
+                    if let Some(tidx) = self.active_text_index() {
+                        let next = !self.project.texts[tidx].glow_enabled;
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.glow_enabled = next;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(tidx) {
+                            t.glow_enabled = next;
+                        }
+                        self.commit_history_now(Some("Toggle Glow"));
+                        self.dirty = true;
                     }
-                    self.commit_history_now(Some("Toggle Glow"));
-                    self.dirty = true;
                     ui.close_menu();
                 }
                 if menu_item(ui, "Clear Sharp Brush Mask", "") {
@@ -1568,92 +1651,93 @@ impl ThumbnailApp {
             ui.separator();
 
             // Paint.NET-style Font & Quick Text Bar right on the top toolbar!
-            let target_idx = self.active_text_index();
-            ui.label(egui::RichText::new("Font:").weak().size(12.0));
-            let cur_font = self.project.texts[target_idx].font_name.clone();
-            let mut picked_font: Option<String> = None;
-            egui::ComboBox::from_id_salt("pdn_top_font")
-                .selected_text(&cur_font)
-                .width(175.0)
-                .show_ui(ui, |ui| {
-                    ui.text_edit_singleline(&mut self.font_search)
-                        .on_hover_text("Filter fonts...");
-                    ui.separator();
-                    let needle = self.font_search.to_lowercase();
-                    for entry in &self.fonts.entries {
-                        if !needle.is_empty()
-                            && !entry.display_name.to_lowercase().contains(&needle)
-                        {
-                            continue;
+            if let Some(target_idx) = self.active_text_index() {
+                ui.label(egui::RichText::new("Font:").weak().size(12.0));
+                let cur_font = self.project.texts[target_idx].font_name.clone();
+                let mut picked_font: Option<String> = None;
+                egui::ComboBox::from_id_salt("pdn_top_font")
+                    .selected_text(&cur_font)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        ui.text_edit_singleline(&mut self.font_search)
+                            .on_hover_text("Filter fonts...");
+                        ui.separator();
+                        let needle = self.font_search.to_lowercase();
+                        for entry in &self.fonts.entries {
+                            if !needle.is_empty()
+                                && !entry.display_name.to_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
+                            let prefix = if entry.is_user_font { "★ " } else { "" };
+                            let label = format!("{prefix}{}", entry.display_name);
+                            if ui
+                                .selectable_label(cur_font == entry.display_name, label)
+                                .clicked()
+                            {
+                                picked_font = Some(entry.display_name.clone());
+                            }
                         }
-                        let prefix = if entry.is_user_font { "★ " } else { "" };
-                        let label = format!("{prefix}{}", entry.display_name);
-                        if ui
-                            .selectable_label(cur_font == entry.display_name, label)
-                            .clicked()
-                        {
-                            picked_font = Some(entry.display_name.clone());
+                    });
+                if let Some(new_font) = picked_font {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.font_name = new_font.clone();
                         }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
+                        t.font_name = new_font;
                     }
-                });
-            if let Some(new_font) = picked_font {
-                if self.sync_all_text_style {
-                    for t in &mut self.project.texts {
-                        t.font_name = new_font.clone();
-                    }
-                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                    t.font_name = new_font;
+                    self.mark_edit("Change Font");
                 }
-                self.mark_edit("Change Font");
-            }
 
-            ui.label(egui::RichText::new("Size:").weak().size(12.0));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.project.texts[0].font_size)
-                        .speed(2.0)
-                        .range(60.0..=460.0)
-                        .suffix(" px"),
-                )
-                .changed()
-            {
-                self.mark_edit("Title Size");
-            }
+                ui.label(egui::RichText::new("Size:").weak().size(12.0));
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.project.texts[target_idx].font_size)
+                            .speed(2.0)
+                            .range(24.0..=460.0)
+                            .suffix(" px"),
+                    )
+                    .changed()
+                {
+                    self.mark_edit("Text Size");
+                }
 
-            ui.separator();
+                ui.separator();
 
-            let mut gl = self.project.texts[target_idx].glow_enabled;
-            if ui.checkbox(&mut gl, "Glow").on_hover_text("Toggle Text Glow (Ctrl+G)").changed() {
-                if self.sync_all_text_style {
-                    for t in &mut self.project.texts {
+                let mut gl = self.project.texts[target_idx].glow_enabled;
+                if ui.checkbox(&mut gl, "Glow").on_hover_text("Toggle Text Glow (Ctrl+G)").changed() {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.glow_enabled = gl;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                         t.glow_enabled = gl;
                     }
-                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                    t.glow_enabled = gl;
+                    self.mark_edit("Toggle Glow");
                 }
-                self.mark_edit("Toggle Glow");
-            }
-            let mut sh = self.project.texts[target_idx].shadow_enabled;
-            if ui.checkbox(&mut sh, "Shadow").changed() {
-                if self.sync_all_text_style {
-                    for t in &mut self.project.texts {
+                let mut sh = self.project.texts[target_idx].shadow_enabled;
+                if ui.checkbox(&mut sh, "Shadow").changed() {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.shadow_enabled = sh;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                         t.shadow_enabled = sh;
                     }
-                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                    t.shadow_enabled = sh;
+                    self.mark_edit("Toggle Shadow");
                 }
-                self.mark_edit("Toggle Shadow");
-            }
-            let mut ol = self.project.texts[target_idx].outline_enabled;
-            if ui.checkbox(&mut ol, "Outline").changed() {
-                if self.sync_all_text_style {
-                    for t in &mut self.project.texts {
+                let mut ol = self.project.texts[target_idx].outline_enabled;
+                if ui.checkbox(&mut ol, "Outline").changed() {
+                    if self.sync_all_text_style {
+                        for t in &mut self.project.texts {
+                            t.outline_enabled = ol;
+                        }
+                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
                         t.outline_enabled = ol;
                     }
-                } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                    t.outline_enabled = ol;
+                    self.mark_edit("Toggle Outline");
                 }
-                self.mark_edit("Toggle Outline");
             }
             if ui
                 .checkbox(&mut self.project.frame.enabled, "Border")
@@ -1755,14 +1839,10 @@ impl ThumbnailApp {
                         .fill(egui::Color32::from_rgb(50, 50, 50));
                     if ui
                         .add(ctr_btn)
-                        .on_hover_text("Center Title & Subtitle (Ctrl+D)")
+                        .on_hover_text("Center Text (Ctrl+D)")
                         .clicked()
                     {
-                        let has_sub = self.project.texts[1].visible;
-                        self.project.texts[0].x = 0.5;
-                        self.project.texts[0].y = if has_sub { 0.47 } else { 0.50 };
-                        self.project.texts[1].x = 0.5;
-                        self.project.texts[1].y = 0.65;
+                        self.center_text_layers();
                         self.mark_edit("Center Text");
                     }
                     ui.end_row();
@@ -1770,10 +1850,17 @@ impl ThumbnailApp {
         });
     }
 
-    /// Paint.NET Floating-style "Colors" Utility Window (Primary/Mid/Secondary + 72+ Categorized Gradients)
+    /// Paint.NET Floating-style "Colors" Utility Window (Start/Mid/End + 72+ Categorized Gradients)
     fn ui_pdn_colors_window(&mut self, ui: &mut egui::Ui) {
         pdn_utility_box(ui, "Colors", |ui| {
-            let target_idx = self.active_text_index();
+            let Some(target_idx) = self.active_text_index() else {
+                ui.label(
+                    egui::RichText::new("No text layers. Click + Text in Layers.")
+                        .size(11.5)
+                        .weak(),
+                );
+                return;
+            };
             let mut fill = self.project.texts[target_idx].fill.clone();
             let mut fill_changed = false;
             let mut edit_label = "Text Color".to_string();
@@ -1945,7 +2032,12 @@ impl ThumbnailApp {
                         .weak(),
                 );
                 if !self.sync_all_text_style {
-                    let target_name = if target_idx == 0 { "Title" } else { "Sub" };
+                    let target_name = self
+                        .project
+                        .texts
+                        .get(target_idx)
+                        .map(|t| t.name.as_str())
+                        .unwrap_or("Text");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(format!("[{target_name}]"))
@@ -2115,140 +2207,165 @@ impl ThumbnailApp {
     /// Right-Top Paint.NET "Text & Effects" Inspector Window
     fn ui_pdn_effects_window(&mut self, ui: &mut egui::Ui) {
         pdn_utility_box(ui, "Text & Effects", |ui| {
-            // Direct Title & Subtitle inputs
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Title:").size(12.0));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.project.texts[0].text)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Title"),
-                    )
-                    .changed()
-                {
-                    self.project.texts[0].visible =
-                        !self.project.texts[0].text.trim().is_empty();
-                    self.mark_edit("Edit Title");
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Sub: ").size(12.0));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.project.texts[1].text)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("(optional subtitle)"),
-                    )
-                    .changed()
-                {
-                    let has_sub = !self.project.texts[1].text.trim().is_empty();
-                    self.project.texts[1].visible = has_sub;
-                    self.project.texts[0].y = if has_sub { 0.47 } else { 0.50 };
-                    self.mark_edit("Edit Subtitle");
-                }
-            });
-
-            if self.project.texts[1].visible {
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.project.texts[1].font_size, 36.0..=220.0)
-                            .text("Sub Size"),
-                    )
-                    .changed()
-                {
-                    self.mark_edit("Subtitle Size");
-                }
-            }
-
             let target_idx = self.active_text_index();
-            if self.project.texts[target_idx].glow_enabled {
-                let mut gi = self.project.texts[target_idx].glow_intensity;
-                let mut gr = self.project.texts[target_idx].glow_radius;
-                let mut gm = self.project.texts[target_idx].glow_match_text;
-                let mut gc = self.project.texts[target_idx].glow_color;
+
+            if let Some(tidx) = target_idx {
+                let layer_label = self.project.texts[tidx].name.clone();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{layer_label}:")).size(12.0));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.project.texts[tidx].text)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Enter text..."),
+                        )
+                        .changed()
+                    {
+                        self.project.texts[tidx].visible =
+                            !self.project.texts[tidx].text.trim().is_empty();
+                        self.mark_edit("Edit Text");
+                    }
+                });
+
+                // Quick Subtitle box when editing primary Title on standard 2-text layout
+                if tidx == 0 && self.project.texts.len() >= 2 && self.project.texts[1].name == "Subtitle" {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Sub: ").size(12.0));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.project.texts[1].text)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("(optional subtitle)"),
+                            )
+                            .changed()
+                        {
+                            let has_sub = !self.project.texts[1].text.trim().is_empty();
+                            self.project.texts[1].visible = has_sub;
+                            self.project.texts[0].y = if has_sub { 0.47 } else { 0.50 };
+                            self.mark_edit("Edit Subtitle");
+                        }
+                    });
+                }
+
+                // Size + Align for active text layer
                 if ui
-                    .add(egui::Slider::new(&mut gi, 0.0..=1.5).text("Glow"))
+                    .add(
+                        egui::Slider::new(&mut self.project.texts[tidx].font_size, 24.0..=460.0)
+                            .text("Text Size"),
+                    )
                     .changed()
                 {
-                    if self.sync_all_text_style {
-                        for t in &mut self.project.texts {
+                    self.mark_edit("Text Size");
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Align:").size(11.5).weak());
+                    let cur = self.project.texts[tidx].align;
+                    for (a, lbl) in [
+                        (TextAlign::Left, "L"),
+                        (TextAlign::Center, "C"),
+                        (TextAlign::Right, "R"),
+                    ] {
+                        if ui.selectable_label(cur == a, lbl).clicked() {
+                            self.project.texts[tidx].align = a;
+                            self.mark_edit("Text Align");
+                        }
+                    }
+                });
+
+                if self.project.texts[tidx].glow_enabled {
+                    let mut gi = self.project.texts[tidx].glow_intensity;
+                    let mut gr = self.project.texts[tidx].glow_radius;
+                    let mut gm = self.project.texts[tidx].glow_match_text;
+                    let mut gc = self.project.texts[tidx].glow_color;
+                    if ui
+                        .add(egui::Slider::new(&mut gi, 0.0..=1.5).text("Glow"))
+                        .changed()
+                    {
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.glow_intensity = gi;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(tidx) {
                             t.glow_intensity = gi;
                         }
-                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                        t.glow_intensity = gi;
+                        self.mark_edit("Text Glow");
                     }
-                    self.mark_edit("Text Glow");
-                }
-                if ui
-                    .add(egui::Slider::new(&mut gr, 1.0..=40.0).text("Glow Size"))
-                    .changed()
-                {
-                    if self.sync_all_text_style {
-                        for t in &mut self.project.texts {
+                    if ui
+                        .add(egui::Slider::new(&mut gr, 1.0..=40.0).text("Glow Size"))
+                        .changed()
+                    {
+                        if self.sync_all_text_style {
+                            for t in &mut self.project.texts {
+                                t.glow_radius = gr;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(tidx) {
                             t.glow_radius = gr;
                         }
-                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                        t.glow_radius = gr;
+                        self.mark_edit("Glow Radius");
                     }
-                    self.mark_edit("Glow Radius");
-                }
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut gm, "Match Text").changed() {
-                        if self.sync_all_text_style {
-                            for t in &mut self.project.texts {
-                                t.glow_match_text = gm;
-                            }
-                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                            t.glow_match_text = gm;
-                        }
-                        self.mark_edit("Glow Match Text");
-                    }
-                    if !gm {
-                        ui.label(egui::RichText::new("Color:").size(11.5));
-                        if ui.color_edit_button_srgb(&mut gc).changed() {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut gm, "Match Text").changed() {
                             if self.sync_all_text_style {
                                 for t in &mut self.project.texts {
+                                    t.glow_match_text = gm;
+                                }
+                            } else if let Some(t) = self.project.texts.get_mut(tidx) {
+                                t.glow_match_text = gm;
+                            }
+                            self.mark_edit("Glow Match Text");
+                        }
+                        if !gm {
+                            ui.label(egui::RichText::new("Color:").size(11.5));
+                            if ui.color_edit_button_srgb(&mut gc).changed() {
+                                if self.sync_all_text_style {
+                                    for t in &mut self.project.texts {
+                                        t.glow_color = gc;
+                                    }
+                                } else if let Some(t) = self.project.texts.get_mut(tidx) {
                                     t.glow_color = gc;
                                 }
-                            } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                                t.glow_color = gc;
+                                self.mark_edit("Glow Color");
                             }
-                            self.mark_edit("Glow Color");
                         }
-                    }
-                });
-            }
-
-            if self.project.texts[target_idx].outline_enabled {
-                let mut ow = self.project.texts[target_idx].outline_width;
-                let mut oc = self.project.texts[target_idx].outline_color;
-                if ui
-                    .add(egui::Slider::new(&mut ow, 1.0..=24.0).text("Outline px"))
-                    .changed()
-                {
-                    if self.sync_all_text_style {
-                        for t in &mut self.project.texts {
-                            t.outline_width = ow;
-                        }
-                    } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                        t.outline_width = ow;
-                    }
-                    self.mark_edit("Outline Width");
+                    });
                 }
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Outline Color:").size(11.5));
-                    if ui.color_edit_button_srgb(&mut oc).changed() {
+
+                if self.project.texts[tidx].outline_enabled {
+                    let mut ow = self.project.texts[tidx].outline_width;
+                    let mut oc = self.project.texts[tidx].outline_color;
+                    if ui
+                        .add(egui::Slider::new(&mut ow, 1.0..=24.0).text("Outline px"))
+                        .changed()
+                    {
                         if self.sync_all_text_style {
                             for t in &mut self.project.texts {
+                                t.outline_width = ow;
+                            }
+                        } else if let Some(t) = self.project.texts.get_mut(tidx) {
+                            t.outline_width = ow;
+                        }
+                        self.mark_edit("Outline Width");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Outline Color:").size(11.5));
+                        if ui.color_edit_button_srgb(&mut oc).changed() {
+                            if self.sync_all_text_style {
+                                for t in &mut self.project.texts {
+                                    t.outline_color = oc;
+                                }
+                            } else if let Some(t) = self.project.texts.get_mut(tidx) {
                                 t.outline_color = oc;
                             }
-                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                            t.outline_color = oc;
+                            self.mark_edit("Outline Color");
                         }
-                        self.mark_edit("Outline Color");
-                    }
-                });
+                    });
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new("No text layers (click + Text in Layers)")
+                        .size(11.5)
+                        .weak(),
+                );
             }
 
             ui.separator();
@@ -2403,8 +2520,8 @@ impl ThumbnailApp {
             }
 
             // Selected Overlay quick 3D controls if an overlay is selected in Layers!
-            if let SelectedLayerKind::Overlay(idx) = self.selected_layer {
-                if let Some(ov) = self.project.overlays.get_mut(idx) {
+            if let SelectedLayerKind::Overlay(ov_id) = self.selected_layer {
+                if let Some(ov) = self.project.overlays.iter_mut().find(|o| o.id == ov_id) {
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("Overlay: {}", ov.name))
@@ -2412,8 +2529,10 @@ impl ThumbnailApp {
                             .strong(),
                     );
                     let mut c = false;
-                    c |= ui.checkbox(&mut ov.above_text, "Above Text").changed();
                     c |= ui.add(egui::Slider::new(&mut ov.scale, 0.08..=1.5).text("Scale")).changed();
+                    c |= ui
+                        .add(egui::Slider::new(&mut ov.rotation_deg, -180.0..=180.0).text("Roll °"))
+                        .changed();
                     c |= ui
                         .add(egui::Slider::new(&mut ov.tilt_yaw_deg, -45.0..=45.0).text("3D Yaw °"))
                         .changed();
@@ -2423,6 +2542,7 @@ impl ThumbnailApp {
                                 .text("3D Pitch °"),
                         )
                         .changed();
+                    c |= ui.checkbox(&mut ov.shadow_enabled, "Drop Shadow").changed();
                     if c {
                         self.mark_edit("Overlay Transform");
                     }
@@ -2466,33 +2586,35 @@ impl ThumbnailApp {
                         )
                         .changed();
 
-                    let mut sop = self.project.texts[target_idx].shadow_opacity;
-                    if ui
-                        .add(egui::Slider::new(&mut sop, 0.0..=1.0).text("Shadow Alpha"))
-                        .changed()
-                    {
-                        if self.sync_all_text_style {
-                            for t in &mut self.project.texts {
+                    if let Some(tidx) = target_idx {
+                        let mut sop = self.project.texts[tidx].shadow_opacity;
+                        if ui
+                            .add(egui::Slider::new(&mut sop, 0.0..=1.0).text("Shadow Alpha"))
+                            .changed()
+                        {
+                            if self.sync_all_text_style {
+                                for t in &mut self.project.texts {
+                                    t.shadow_opacity = sop;
+                                }
+                            } else if let Some(t) = self.project.texts.get_mut(tidx) {
                                 t.shadow_opacity = sop;
                             }
-                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                            t.shadow_opacity = sop;
+                            c = true;
                         }
-                        c = true;
-                    }
-                    let mut rot = self.project.texts[target_idx].rotation_deg;
-                    if ui
-                        .add(egui::Slider::new(&mut rot, -25.0..=25.0).text("Text Angle °"))
-                        .changed()
-                    {
-                        if self.sync_all_text_style {
-                            for t in &mut self.project.texts {
+                        let mut rot = self.project.texts[tidx].rotation_deg;
+                        if ui
+                            .add(egui::Slider::new(&mut rot, -25.0..=25.0).text("Text Angle °"))
+                            .changed()
+                        {
+                            if self.sync_all_text_style {
+                                for t in &mut self.project.texts {
+                                    t.rotation_deg = rot;
+                                }
+                            } else if let Some(t) = self.project.texts.get_mut(tidx) {
                                 t.rotation_deg = rot;
                             }
-                        } else if let Some(t) = self.project.texts.get_mut(target_idx) {
-                            t.rotation_deg = rot;
+                            c = true;
                         }
-                        c = true;
                     }
                     let f = &mut self.project.frame;
                     egui::ComboBox::from_id_salt("pdn_rim_mode")
@@ -2516,105 +2638,400 @@ impl ThumbnailApp {
         });
     }
 
-    /// Paint.NET Classic "Layers" Window (Checkbox toggles + Layer stack + Bottom action bar!)
+    /// Real Paint.NET-style "Layers" Window (True Z-Order, Add/Dup/Del/Reorder, Opacity, Blend Modes, BG toggle!)
     fn ui_pdn_layers_window(&mut self, ui: &mut egui::Ui) {
         pdn_utility_box(ui, "Layers", |ui| {
-            // Top-to-bottom Paint.NET layer stack
+            self.project.sync_layer_order();
+            let order = self.project.layer_order.clone();
             let mut layer_changed = false;
+            let mut commit_rename: Option<(LayerRef, String)> = None;
 
-            // Title layer
-            let title_sel = self.selected_layer == SelectedLayerKind::Title;
-            if pdn_layer_row(
-                ui,
-                "T",
-                &format!("Title ({})", self.project.texts[0].text),
-                &mut self.project.texts[0].visible,
-                title_sel,
-                &mut layer_changed,
-            ) {
-                self.selected_layer = SelectedLayerKind::Title;
-            }
+            // Scrollable top-to-bottom real z-order layer stack
+            egui::ScrollArea::vertical()
+                .id_salt("pdn_layers_scroll")
+                .max_height(185.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for &lref in order.iter().rev() {
+                        match lref {
+                            LayerRef::Text(id) => {
+                                if let Some(t) = self.project.texts.iter_mut().find(|x| x.id == id) {
+                                    let sel = self.selected_layer == SelectedLayerKind::Text(id);
+                                    let is_renaming = self.renaming_layer == Some(lref);
+                                    if is_renaming {
+                                        ui.horizontal(|ui| {
+                                            let te = ui.add(
+                                                egui::TextEdit::singleline(&mut self.layer_rename_buf)
+                                                    .desired_width(ui.available_width() - 36.0),
+                                            );
+                                            let enter = te.lost_focus()
+                                                && ui.input(|k| k.key_pressed(egui::Key::Enter));
+                                            if ui.small_button("OK").clicked() || enter {
+                                                commit_rename =
+                                                    Some((lref, self.layer_rename_buf.clone()));
+                                            }
+                                        });
+                                    } else {
+                                        let snippet = if t.text.trim().is_empty() {
+                                            format!("{} (empty)", t.name)
+                                        } else if t.name.eq_ignore_ascii_case(t.text.trim()) {
+                                            t.name.clone()
+                                        } else {
+                                            format!("{} ({})", t.name, t.text.trim())
+                                        };
+                                        let mut badges = String::new();
+                                        let bl = t.blend_mode.short_label();
+                                        if !bl.is_empty() {
+                                            badges.push_str(&format!(" [{bl}]"));
+                                        }
+                                        if t.opacity < 0.995 {
+                                            badges.push_str(&format!(
+                                                " {:.0}%",
+                                                t.opacity * 100.0
+                                            ));
+                                        }
+                                        let label = format!("{snippet}{badges}");
+                                        let (clicked, dbl) = pdn_layer_row_ex(
+                                            ui,
+                                            "T",
+                                            &label,
+                                            &mut t.visible,
+                                            sel,
+                                            &mut layer_changed,
+                                        );
+                                        if clicked {
+                                            self.selected_layer = SelectedLayerKind::Text(id);
+                                        }
+                                        if dbl {
+                                            self.selected_layer = SelectedLayerKind::Text(id);
+                                            self.renaming_layer = Some(lref);
+                                            self.layer_rename_buf = t.name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            LayerRef::Overlay(id) => {
+                                if let Some(ov) =
+                                    self.project.overlays.iter_mut().find(|x| x.id == id)
+                                {
+                                    let sel = self.selected_layer == SelectedLayerKind::Overlay(id);
+                                    let is_renaming = self.renaming_layer == Some(lref);
+                                    if is_renaming {
+                                        ui.horizontal(|ui| {
+                                            let te = ui.add(
+                                                egui::TextEdit::singleline(&mut self.layer_rename_buf)
+                                                    .desired_width(ui.available_width() - 36.0),
+                                            );
+                                            let enter = te.lost_focus()
+                                                && ui.input(|k| k.key_pressed(egui::Key::Enter));
+                                            if ui.small_button("OK").clicked() || enter {
+                                                commit_rename =
+                                                    Some((lref, self.layer_rename_buf.clone()));
+                                            }
+                                        });
+                                    } else {
+                                        let mut badges = String::new();
+                                        let bl = ov.blend_mode.short_label();
+                                        if !bl.is_empty() {
+                                            badges.push_str(&format!(" [{bl}]"));
+                                        }
+                                        if ov.opacity < 0.995 {
+                                            badges.push_str(&format!(
+                                                " {:.0}%",
+                                                ov.opacity * 100.0
+                                            ));
+                                        }
+                                        let label = format!("{}{badges}", ov.name);
+                                        let (clicked, dbl) = pdn_layer_row_ex(
+                                            ui,
+                                            "O",
+                                            &label,
+                                            &mut ov.visible,
+                                            sel,
+                                            &mut layer_changed,
+                                        );
+                                        if clicked {
+                                            self.selected_layer = SelectedLayerKind::Overlay(id);
+                                        }
+                                        if dbl {
+                                            self.selected_layer = SelectedLayerKind::Overlay(id);
+                                            self.renaming_layer = Some(lref);
+                                            self.layer_rename_buf = ov.name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            LayerRef::BorderFrame => {
+                                let sel = self.selected_layer == SelectedLayerKind::BorderFrame;
+                                let (clicked, _) = pdn_layer_row_ex(
+                                    ui,
+                                    "#",
+                                    "Border Frame",
+                                    &mut self.project.frame.enabled,
+                                    sel,
+                                    &mut layer_changed,
+                                );
+                                if clicked {
+                                    self.selected_layer = SelectedLayerKind::BorderFrame;
+                                }
+                            }
+                        }
+                    }
 
-            // Subtitle layer
-            let sub_sel = self.selected_layer == SelectedLayerKind::Subtitle;
-            let sub_label = if self.project.texts[1].text.is_empty() {
-                "Subtitle (empty)".to_string()
-            } else {
-                format!("Subtitle ({})", self.project.texts[1].text)
-            };
-            if pdn_layer_row(
-                ui,
-                "T",
-                &sub_label,
-                &mut self.project.texts[1].visible,
-                sub_sel,
-                &mut layer_changed,
-            ) {
-                self.selected_layer = SelectedLayerKind::Subtitle;
-            }
+                    // Bottom-most Background layer (real working visibility toggle!)
+                    let bg_sel = self.selected_layer == SelectedLayerKind::Background;
+                    let (clicked, _) = pdn_layer_row_ex(
+                        ui,
+                        "BG",
+                        "Background",
+                        &mut self.project.bg_visible,
+                        bg_sel,
+                        &mut layer_changed,
+                    );
+                    if clicked {
+                        self.selected_layer = SelectedLayerKind::Background;
+                    }
+                });
 
-            // Overlay layers
-            for i in (0..self.project.overlays.len()).rev() {
-                let sel = self.selected_layer == SelectedLayerKind::Overlay(i);
-                let name = self.project.overlays[i].name.clone();
-                if pdn_layer_row(
-                    ui,
-                    "O",
-                    &name,
-                    &mut self.project.overlays[i].visible,
-                    sel,
-                    &mut layer_changed,
-                ) {
-                    self.selected_layer = SelectedLayerKind::Overlay(i);
+            if let Some((lref, new_name)) = commit_rename {
+                let trimmed = new_name.trim();
+                if !trimmed.is_empty() {
+                    match lref {
+                        LayerRef::Text(id) => {
+                            if let Some(t) = self.project.texts.iter_mut().find(|x| x.id == id) {
+                                t.name = trimmed.to_string();
+                                self.mark_edit("Rename Layer");
+                            }
+                        }
+                        LayerRef::Overlay(id) => {
+                            if let Some(o) = self.project.overlays.iter_mut().find(|x| x.id == id) {
+                                o.name = trimmed.to_string();
+                                self.mark_edit("Rename Layer");
+                            }
+                        }
+                        LayerRef::BorderFrame => {}
+                    }
                 }
-            }
-
-            // Border Frame layer
-            let border_sel = self.selected_layer == SelectedLayerKind::BorderFrame;
-            if pdn_layer_row(
-                ui,
-                "#",
-                "Border Frame",
-                &mut self.project.frame.enabled,
-                border_sel,
-                &mut layer_changed,
-            ) {
-                self.selected_layer = SelectedLayerKind::BorderFrame;
-            }
-
-            // Background layer (always visible)
-            let bg_sel = self.selected_layer == SelectedLayerKind::Background;
-            let mut bg_vis = true;
-            let mut dummy = false;
-            if pdn_layer_row(ui, "BG", "Background", &mut bg_vis, bg_sel, &mut dummy) {
-                self.selected_layer = SelectedLayerKind::Background;
+                self.renaming_layer = None;
             }
 
             if layer_changed {
                 self.mark_edit("Toggle Layer");
             }
 
-            // Paint.NET bottom layer action bar
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.small_button("+ Overlay").on_hover_text("Add Overlay Layer (Ctrl+Shift+O)").clicked() {
-                    self.open_overlay_dialog();
-                }
-                let can_del = matches!(self.selected_layer, SelectedLayerKind::Overlay(_));
-                if ui
-                    .add_enabled(can_del, egui::Button::new("x Del").small())
-                    .on_hover_text("Delete Selected Overlay")
-                    .clicked()
-                {
-                    if let SelectedLayerKind::Overlay(idx) = self.selected_layer {
-                        if idx < self.project.overlays.len() {
-                            self.project.overlays.remove(idx);
-                            self.selected_layer = SelectedLayerKind::Title;
-                            self.mark_edit("Delete Overlay");
+            // Selected layer Opacity + Blend Mode (or BG fallback solid color)
+            ui.add_space(3.0);
+            match self.selected_layer {
+                SelectedLayerKind::Text(id) => {
+                    if let Some(t) = self.project.texts.iter_mut().find(|x| x.id == id) {
+                        let mut pct = (t.opacity * 100.0).round();
+                        let mut changed = false;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .text("Opacity"),
+                            )
+                            .changed()
+                        {
+                            t.opacity = (pct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Blend:").size(11.5).weak());
+                            egui::ComboBox::from_id_salt(("layer_blend_text", id))
+                                .selected_text(t.blend_mode.label())
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    for &mode in BlendMode::ALL {
+                                        if ui
+                                            .selectable_label(t.blend_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            t.blend_mode = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        if changed {
+                            self.mark_edit("Layer Properties");
                         }
                     }
                 }
-                if ui.small_button("Reset").on_hover_text("Reset Style (Ctrl+R)").clicked() {
+                SelectedLayerKind::Overlay(id) => {
+                    if let Some(ov) = self.project.overlays.iter_mut().find(|x| x.id == id) {
+                        let mut pct = (ov.opacity * 100.0).round();
+                        let mut changed = false;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .text("Opacity"),
+                            )
+                            .changed()
+                        {
+                            ov.opacity = (pct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Blend:").size(11.5).weak());
+                            egui::ComboBox::from_id_salt(("layer_blend_ov", id))
+                                .selected_text(ov.blend_mode.label())
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    for &mode in BlendMode::ALL {
+                                        if ui
+                                            .selectable_label(ov.blend_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            ov.blend_mode = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        if changed {
+                            self.mark_edit("Layer Properties");
+                        }
+                    }
+                }
+                SelectedLayerKind::Background => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Solid Fallback:").size(11.5).weak());
+                        if ui
+                            .color_edit_button_srgb(&mut self.project.bg_solid_color)
+                            .changed()
+                        {
+                            self.mark_edit("BG Solid Color");
+                        }
+                    });
+                }
+                SelectedLayerKind::BorderFrame => {}
+            }
+
+            // Paint.NET Layer Action Bar (2 crisp rows: Add/Dup/Del + Up/Down/Ren/Reset)
+            ui.add_space(4.0);
+            let sel_ref = self.selected_layer_ref();
+            let can_dup_del = matches!(
+                sel_ref,
+                Some(LayerRef::Text(_)) | Some(LayerRef::Overlay(_))
+            );
+            let can_up = sel_ref.map_or(false, |r| self.project.can_move_up(r));
+            let can_down = sel_ref.map_or(false, |r| self.project.can_move_down(r));
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .small_button("+ Text")
+                    .on_hover_text("Add a new Text Layer above selection")
+                    .clicked()
+                {
+                    let font = self.fonts.default_font_name.clone();
+                    let new_id = self.project.add_text_layer(font, sel_ref);
+                    self.selected_layer = SelectedLayerKind::Text(new_id);
+                    self.commit_history_now(Some("Add Text Layer"));
+                    self.dirty = true;
+                    self.set_status("Added new Text layer", false);
+                }
+                if ui
+                    .small_button("+ Img")
+                    .on_hover_text("Add Image / Overlay Layer (Ctrl+Shift+O)")
+                    .clicked()
+                {
+                    self.open_overlay_dialog();
+                }
+                if ui
+                    .add_enabled(can_dup_del, egui::Button::new("Dup").small())
+                    .on_hover_text("Duplicate Selected Layer (Ctrl+J)")
+                    .clicked()
+                {
+                    if let Some(r) = sel_ref {
+                        if let Some(new_ref) = self.project.duplicate_layer(r) {
+                            self.selected_layer = match new_ref {
+                                LayerRef::Text(id) => SelectedLayerKind::Text(id),
+                                LayerRef::Overlay(id) => SelectedLayerKind::Overlay(id),
+                                LayerRef::BorderFrame => SelectedLayerKind::BorderFrame,
+                            };
+                            self.commit_history_now(Some("Duplicate Layer"));
+                            self.dirty = true;
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(can_dup_del, egui::Button::new("Del").small())
+                    .on_hover_text("Delete Selected Layer")
+                    .clicked()
+                {
+                    if let Some(r) = sel_ref {
+                        if self.project.delete_layer(r) {
+                            self.renaming_layer = None;
+                            self.ensure_valid_selection();
+                            self.commit_history_now(Some("Delete Layer"));
+                            self.dirty = true;
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .add_enabled(can_up, egui::Button::new("Up").small())
+                    .on_hover_text("Move Layer Up (render higher)")
+                    .clicked()
+                {
+                    if let Some(r) = sel_ref {
+                        if self.project.move_layer_up(r) {
+                            self.commit_history_now(Some("Move Layer Up"));
+                            self.dirty = true;
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(can_down, egui::Button::new("Down").small())
+                    .on_hover_text("Move Layer Down (render lower)")
+                    .clicked()
+                {
+                    if let Some(r) = sel_ref {
+                        if self.project.move_layer_down(r) {
+                            self.commit_history_now(Some("Move Layer Down"));
+                            self.dirty = true;
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(can_dup_del, egui::Button::new("Ren").small())
+                    .on_hover_text("Rename Selected Layer (or double-click layer)")
+                    .clicked()
+                {
+                    if let Some(r) = sel_ref {
+                        self.renaming_layer = Some(r);
+                        self.layer_rename_buf = match r {
+                            LayerRef::Text(id) => self
+                                .project
+                                .texts
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_default(),
+                            LayerRef::Overlay(id) => self
+                                .project
+                                .overlays
+                                .iter()
+                                .find(|o| o.id == id)
+                                .map(|o| o.name.clone())
+                                .unwrap_or_default(),
+                            LayerRef::BorderFrame => String::new(),
+                        };
+                    }
+                }
+                if ui
+                    .small_button("Reset")
+                    .on_hover_text("Reset Style (Ctrl+R)")
+                    .clicked()
+                {
                     self.reset_to_default_style();
                 }
             });
@@ -3230,19 +3647,14 @@ impl ThumbnailApp {
                 } else {
                     let delta_units = (scroll_y / 50.0).clamp(-3.0, 3.0);
                     match self.selected_layer {
-                        SelectedLayerKind::Title => {
-                            let t = &mut self.project.texts[0];
-                            t.font_size = (t.font_size + delta_units * 10.0).clamp(60.0, 460.0);
-                            self.mark_edit("Resize Title");
-                        }
-                        SelectedLayerKind::Subtitle => {
-                            if let Some(t) = self.project.texts.get_mut(1) {
-                                t.font_size = (t.font_size + delta_units * 7.0).clamp(36.0, 220.0);
-                                self.mark_edit("Resize Subtitle");
+                        SelectedLayerKind::Text(id) => {
+                            if let Some(t) = self.project.texts.iter_mut().find(|x| x.id == id) {
+                                t.font_size = (t.font_size + delta_units * 10.0).clamp(24.0, 460.0);
+                                self.mark_edit("Resize Text");
                             }
                         }
-                        SelectedLayerKind::Overlay(idx) => {
-                            if let Some(ov) = self.project.overlays.get_mut(idx) {
+                        SelectedLayerKind::Overlay(id) => {
+                            if let Some(ov) = self.project.overlays.iter_mut().find(|x| x.id == id) {
                                 ov.scale = (ov.scale + delta_units * 0.04).clamp(0.08, 1.5);
                                 self.mark_edit("Resize Overlay");
                             }
@@ -3373,11 +3785,12 @@ impl ThumbnailApp {
                             if (ny - 0.5).abs() < 0.015 {
                                 ny = 0.5;
                             }
-                            let idx = self.active_text_index();
-                            if let Some(t) = self.project.texts.get_mut(idx) {
-                                t.x = nx;
-                                t.y = ny;
-                                self.mark_edit("Place Text");
+                            if let Some(idx) = self.active_text_index() {
+                                if let Some(t) = self.project.texts.get_mut(idx) {
+                                    t.x = nx;
+                                    t.y = ny;
+                                    self.mark_edit("Place Text");
+                                }
                             }
                         }
                     }
@@ -3411,26 +3824,20 @@ impl ThumbnailApp {
                                 .copied()
                             {
                                 if hit.is_text {
-                                    if let Some(idx) =
-                                        self.project.texts.iter().position(|t| t.id == hit.id)
+                                    if let Some(t) =
+                                        self.project.texts.iter().find(|t| t.id == hit.id)
                                     {
-                                        self.selected_layer = if idx == 0 {
-                                            SelectedLayerKind::Title
-                                        } else {
-                                            SelectedLayerKind::Subtitle
-                                        };
-                                        let t = &self.project.texts[idx];
+                                        self.selected_layer = SelectedLayerKind::Text(hit.id);
                                         self.drag_state = Some(DragState {
                                             target: DragTarget::Text(hit.id),
                                             start_mouse_norm: (nx, ny),
                                             start_pos: (t.x, t.y),
                                         });
                                     }
-                                } else if let Some(idx) =
-                                    self.project.overlays.iter().position(|o| o.id == hit.id)
+                                } else if let Some(o) =
+                                    self.project.overlays.iter().find(|o| o.id == hit.id)
                                 {
-                                    self.selected_layer = SelectedLayerKind::Overlay(idx);
-                                    let o = &self.project.overlays[idx];
+                                    self.selected_layer = SelectedLayerKind::Overlay(hit.id);
                                     self.drag_state = Some(DragState {
                                         target: DragTarget::Overlay(hit.id),
                                         start_mouse_norm: (nx, ny),
@@ -3736,15 +4143,16 @@ fn pdn_utility_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mu
         });
 }
 
-fn pdn_layer_row(
+fn pdn_layer_row_ex(
     ui: &mut egui::Ui,
     icon: &str,
     name: &str,
     visible: &mut bool,
     selected: bool,
     changed: &mut bool,
-) -> bool {
+) -> (bool, bool) {
     let mut clicked = false;
+    let mut double_clicked = false;
     let bg = if selected {
         egui::Color32::from_rgb(45, 108, 184)
     } else {
@@ -3773,13 +4181,16 @@ fn pdn_layer_row(
                     .truncate()
                     .sense(egui::Sense::click()),
                 );
-                if resp.clicked() {
+                if resp.double_clicked() {
+                    double_clicked = true;
+                    clicked = true;
+                } else if resp.clicked() {
                     clicked = true;
                 }
             });
         });
     ui.add_space(2.0);
-    clicked
+    (clicked, double_clicked)
 }
 
 fn configure_paintnet_dark_theme(ctx: &egui::Context) {
