@@ -13,8 +13,8 @@ The easiest way to make clean Minecraft YouTube thumbnails in the style of **[@A
 
 ## Quick Start
 
-### Option 1 — Run Prebuilt Binary
-Download `AutoThumbnailMaker.exe` (Windows) or `AutoThumbnailMaker-linux-x86_64` (Linux) from this repo and double-click to run.
+### Option 1 — Download Prebuilt Binary (Recommended)
+Grab the latest Windows (`AutoThumbnailMaker.exe`) or Linux (`AutoThumbnailMaker-linux-x86_64`) build from **[Releases](https://github.com/MichaelStetson/Thumbnail-Maker/releases/latest)** and run it directly.
 
 ### Option 2 — Build From Source
 Requires [Rust](https://rustup.rs/):
