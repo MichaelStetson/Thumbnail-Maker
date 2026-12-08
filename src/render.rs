@@ -200,6 +200,10 @@ impl RenderEngine {
         self.border_mask_cache = None;
     }
 
+    pub fn overlay_image(&self, path: &str) -> Option<&RgbaImage> {
+        self.overlay_cache.get(path)
+    }
+
     pub fn preload_overlay(&mut self, path: &str) -> Result<(), String> {
         if !self.overlay_cache.contains_key(path) {
             let img = crate::pdn::load_overlay_image(std::path::Path::new(path))?;
@@ -1931,7 +1935,58 @@ fn rasterize_text_sprite(
     })
 }
 
-/// Blends straight RGB `[0..255]` with alpha `a` onto destination RGB `[0..255]` using `mode`.
+/// Exact Paint.NET 5 per-channel blend component matching `PaintDotNet.Rendering.CompositionOps`.
+#[inline(always)]
+fn pdn_blend_channel(dst: f32, src: f32, mode: BlendMode) -> f32 {
+    match mode {
+        BlendMode::Normal => src,
+        BlendMode::Multiply => (dst * src) * (1.0 / 255.0),
+        BlendMode::Additive => (dst + src).min(255.0),
+        BlendMode::ColorBurn => {
+            if src <= 0.5 {
+                0.0
+            } else {
+                (255.0 - ((255.0 - dst) * 255.0) / src).max(0.0)
+            }
+        }
+        BlendMode::ColorDodge => {
+            if src >= 254.5 {
+                255.0
+            } else {
+                ((dst * 255.0) / (255.0 - src)).min(255.0)
+            }
+        }
+        BlendMode::Reflect => {
+            if src >= 254.5 {
+                255.0
+            } else {
+                ((dst * dst) / (255.0 - src)).min(255.0)
+            }
+        }
+        BlendMode::Glow => {
+            if dst >= 254.5 {
+                255.0
+            } else {
+                ((src * src) / (255.0 - dst)).min(255.0)
+            }
+        }
+        BlendMode::Overlay => {
+            if dst < 128.0 {
+                (2.0 * dst * src) * (1.0 / 255.0)
+            } else {
+                255.0 - (2.0 * (255.0 - dst) * (255.0 - src)) * (1.0 / 255.0)
+            }
+        }
+        BlendMode::Difference => (src - dst).abs(),
+        BlendMode::Negation => 255.0 - (255.0 - dst - src).abs(),
+        BlendMode::Lighten => dst.max(src),
+        BlendMode::Darken => dst.min(src),
+        BlendMode::Screen => src + dst - (src * dst) * (1.0 / 255.0),
+        BlendMode::Xor => ((dst.clamp(0.0, 255.0) as u8) ^ (src.clamp(0.0, 255.0) as u8)) as f32,
+    }
+}
+
+/// Blends straight RGB `[0..255]` with alpha `a` onto destination RGB `[0..255]` using exact Paint.NET `mode`.
 #[inline(always)]
 fn blend_straight(
     sr: f32,
@@ -1944,35 +1999,13 @@ fn blend_straight(
     mode: BlendMode,
 ) -> (f32, f32, f32) {
     let inv = 1.0 - a;
-    match mode {
-        BlendMode::Normal => (dr * inv + sr * a, dg * inv + sg * a, db * inv + sb * a),
-        BlendMode::Additive => (dr + sr * a, dg + sg * a, db + sb * a),
-        BlendMode::Screen => {
-            let br = 255.0 - (255.0 - dr) * (255.0 - sr) * (1.0 / 255.0);
-            let bg = 255.0 - (255.0 - dg) * (255.0 - sg) * (1.0 / 255.0);
-            let bb = 255.0 - (255.0 - db) * (255.0 - sb) * (1.0 / 255.0);
-            (dr * inv + br * a, dg * inv + bg * a, db * inv + bb * a)
-        }
-        BlendMode::Multiply => {
-            let br = dr * sr * (1.0 / 255.0);
-            let bg = dg * sg * (1.0 / 255.0);
-            let bb = db * sb * (1.0 / 255.0);
-            (dr * inv + br * a, dg * inv + bg * a, db * inv + bb * a)
-        }
-        BlendMode::Overlay => {
-            let ov = |d: f32, s: f32| {
-                if d < 127.5 {
-                    (2.0 * d * s) * (1.0 / 255.0)
-                } else {
-                    255.0 - 2.0 * (255.0 - d) * (255.0 - s) * (1.0 / 255.0)
-                }
-            };
-            let br = ov(dr, sr);
-            let bg = ov(dg, sg);
-            let bb = ov(db, sb);
-            (dr * inv + br * a, dg * inv + bg * a, db * inv + bb * a)
-        }
+    if matches!(mode, BlendMode::Normal) {
+        return (dr * inv + sr * a, dg * inv + sg * a, db * inv + sb * a);
     }
+    let br = pdn_blend_channel(dr, sr, mode);
+    let bg = pdn_blend_channel(dg, sg, mode);
+    let bb = pdn_blend_channel(db, sb, mode);
+    (dr * inv + br * a, dg * inv + bg * a, db * inv + bb * a)
 }
 
 /// Blends premultiplied RGB `(pr, pg, pb)` (with alpha `a0`) scaled by `opacity` onto destination RGB.
@@ -2898,8 +2931,12 @@ mod tests {
         assert_eq!(proj.texts.len(), 3);
 
         proj.frame.enabled = true;
-        proj.move_layer_up(LayerRef::BorderFrame);
-        proj.move_layer_up(LayerRef::BorderFrame);
+        assert!(proj.move_layer_to_top(LayerRef::BorderFrame));
+        assert_eq!(proj.layer_order.last().copied(), Some(LayerRef::BorderFrame));
+        assert!(proj.move_layer_to_bottom(LayerRef::BorderFrame));
+        assert_eq!(proj.layer_order.first().copied(), Some(LayerRef::BorderFrame));
+        assert!(proj.reorder_layer_display(LayerRef::BorderFrame, 0));
+        assert_eq!(proj.layer_order.last().copied(), Some(LayerRef::BorderFrame));
         for &mode in BlendMode::ALL {
             proj.texts[0].blend_mode = mode;
             proj.texts[0].opacity = 0.7;

@@ -195,13 +195,23 @@ impl Default for FrameSettings {
     }
 }
 
+/// All 14 official Paint.NET LayerBlendMode values (matching PaintDotNet.LayerBlendMode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlendMode {
     Normal,
-    Additive,
-    Screen,
     Multiply,
+    Additive,
+    ColorBurn,
+    ColorDodge,
+    Reflect,
+    Glow,
     Overlay,
+    Difference,
+    Negation,
+    Lighten,
+    Darken,
+    Screen,
+    Xor,
 }
 
 impl Default for BlendMode {
@@ -213,29 +223,37 @@ impl Default for BlendMode {
 impl BlendMode {
     pub const ALL: &'static [BlendMode] = &[
         Self::Normal,
-        Self::Additive,
-        Self::Screen,
         Self::Multiply,
+        Self::Additive,
+        Self::ColorBurn,
+        Self::ColorDodge,
+        Self::Reflect,
+        Self::Glow,
         Self::Overlay,
+        Self::Difference,
+        Self::Negation,
+        Self::Lighten,
+        Self::Darken,
+        Self::Screen,
+        Self::Xor,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
-            Self::Additive => "Additive (Glow)",
-            Self::Screen => "Screen",
             Self::Multiply => "Multiply",
+            Self::Additive => "Additive",
+            Self::ColorBurn => "Color Burn",
+            Self::ColorDodge => "Color Dodge",
+            Self::Reflect => "Reflect",
+            Self::Glow => "Glow",
             Self::Overlay => "Overlay",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Normal => "",
-            Self::Additive => "Add",
-            Self::Screen => "Scr",
-            Self::Multiply => "Mul",
-            Self::Overlay => "Ovl",
+            Self::Difference => "Difference",
+            Self::Negation => "Negation",
+            Self::Lighten => "Lighten",
+            Self::Darken => "Darken",
+            Self::Screen => "Screen",
+            Self::Xor => "Xor",
         }
     }
 }
@@ -753,6 +771,50 @@ impl ThumbnailProject {
             }
         }
         false
+    }
+
+    pub fn move_layer_to_top(&mut self, target: LayerRef) -> bool {
+        self.sync_layer_order();
+        if let Some(pos) = self.layer_order.iter().position(|&r| r == target) {
+            if pos + 1 < self.layer_order.len() {
+                let item = self.layer_order.remove(pos);
+                self.layer_order.push(item);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn move_layer_to_bottom(&mut self, target: LayerRef) -> bool {
+        self.sync_layer_order();
+        if let Some(pos) = self.layer_order.iter().position(|&r| r == target) {
+            if pos > 0 {
+                let item = self.layer_order.remove(pos);
+                self.layer_order.insert(0, item);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reorders `src` to land at `dst_display_idx` (where 0 = topmost displayed layer, len-1 = bottommost).
+    pub fn reorder_layer_display(&mut self, src: LayerRef, dst_display_idx: usize) -> bool {
+        self.sync_layer_order();
+        let len = self.layer_order.len();
+        if len < 2 {
+            return false;
+        }
+        let Some(src_pos) = self.layer_order.iter().position(|&r| r == src) else {
+            return false;
+        };
+        let target_pos = (len - 1).saturating_sub(dst_display_idx.min(len - 1));
+        if src_pos == target_pos {
+            return false;
+        }
+        let item = self.layer_order.remove(src_pos);
+        let clamped = target_pos.min(self.layer_order.len());
+        self.layer_order.insert(clamped, item);
+        true
     }
 
     pub fn can_move_up(&self, target: LayerRef) -> bool {

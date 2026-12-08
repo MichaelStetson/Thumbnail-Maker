@@ -15,7 +15,7 @@ The easiest way to make clean Minecraft YouTube thumbnails in the style of **[@A
 - **1280x720 YouTube-ready export:** crisp PNG/JPG export in one click (`Ctrl+E`).
 - **Fast real-time blur & color controls:** lag-free Gaussian, Zoom, and Radial blur sliders with multi-stage caching, brightness, contrast, saturation, inset border frame, and optional vignette.
 - **72+ gradients & glowing text:** 72 curated gradients across 8 categories (with 3-stop Mid color picker & randomizer), unlimited text & image layers, soft outer glow, drop shadow, outline, rotation, and drag-to-position directly on the canvas.
-- **Full Paint.NET-style layer system:** add/duplicate/delete/rename text & overlay layers, reorder z-order (`Up`/`Down`), per-layer opacity & blend modes (`Normal`, `Additive`, `Screen`, `Multiply`, `Overlay`), and toggleable background.
+- **Full Paint.NET-style layer system:** live checkerboard miniature layer thumbnails, drag-to-reorder z-order (`Up`/`Down` or `Shift+Click` for Top/Bottom), `F4` Layer Properties modal (with live preview & Cancel revert), right-click layer menu, all 14 Paint.NET blend modes (`Normal`, `Multiply`, `Additive`, `Color Burn`, `Color Dodge`, `Reflect`, `Glow`, `Overlay`, `Difference`, `Negation`, `Lighten`, `Darken`, `Screen`, `Xor`), `0-255` opacity, and toggleable background.
 - **Paste or drop anything:** press `Ctrl+V` (supports Windows Clipboard History `Win+V`) or drag & drop `.png`, `.jpg`, `.webp`, or Paint.NET `.pdn` files straight onto the window.
 - **One-click style presets:** switch gradient/glow themes instantly (`Ctrl+1` - `Ctrl+8`) or save/load your own JSON templates.
 - **Native & lightweight:** fast Rust desktop app (Windows & Linux) + CLI batch mode for automating thumbnails.
@@ -43,7 +43,9 @@ The compiled executable will be at `target/release/thumbnail-maker.exe` (or `tar
 | Paste image from clipboard (`Win+V` supported) | `Ctrl+V` |
 | Open background image / `.pdn` | `Ctrl+O` |
 | Export thumbnail (`1280x720` PNG) | `Ctrl+E` |
+| Add new text layer | `Ctrl+Shift+N` |
 | Duplicate selected layer | `Ctrl+J` |
+| Layer Properties (Blend Mode & Opacity) | `F4` or Double-click layer |
 | Quick style presets | `Ctrl+1` - `Ctrl+8` |
 | Move text / overlay / background | Drag directly on preview |
 | Resize selected layer | Scroll wheel over canvas |
