@@ -218,7 +218,7 @@ impl ThumbnailApp {
             snap_guide_x: false,
             snap_guide_y: false,
             prev_win_ctrl_v: false,
-            status_msg: "Ready — Drop a screenshot, Ctrl+O to open, or Ctrl+V to paste".to_string(),
+            status_msg: "Ready - Drop a screenshot, Ctrl+O to open, or Ctrl+V to paste".to_string(),
             status_is_error: false,
         };
 
@@ -4063,10 +4063,14 @@ impl ThumbnailApp {
                                 .desired_width(220.0)
                                 .hint_text("Search thumbnails..."),
                         );
+                        let n = self.saved_projects.len();
                         ui.label(
-                            egui::RichText::new(format!("{} projects", self.saved_projects.len()))
-                                .size(12.0)
-                                .weak(),
+                            egui::RichText::new(format!(
+                                "{n} {}",
+                                if n == 1 { "project" } else { "projects" }
+                            ))
+                            .size(12.0)
+                            .weak(),
                         );
                     });
                 });
@@ -4148,69 +4152,71 @@ impl ThumbnailApp {
                                     .corner_radius(4.0)
                                     .inner_margin(egui::Margin::same(7))
                                     .show(ui, |ui| {
-                                        ui.set_width(img_w);
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            egui::vec2(img_w, img_h),
-                                            egui::Sense::click(),
-                                        );
-                                        let hovered = resp.hovered();
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            3.0,
-                                            if hovered {
-                                                egui::Color32::from_rgb(48, 58, 74)
-                                            } else {
-                                                egui::Color32::from_rgb(33, 34, 38)
-                                            },
-                                        );
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            3.0,
-                                            egui::Stroke::new(
-                                                1.5_f32,
+                                        ui.vertical(|ui| {
+                                            ui.set_width(img_w);
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                egui::vec2(img_w, img_h),
+                                                egui::Sense::click(),
+                                            );
+                                            let hovered = resp.hovered();
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                3.0,
                                                 if hovered {
-                                                    egui::Color32::from_rgb(75, 160, 255)
+                                                    egui::Color32::from_rgb(48, 58, 74)
                                                 } else {
-                                                    egui::Color32::from_rgb(78, 82, 92)
+                                                    egui::Color32::from_rgb(33, 34, 38)
                                                 },
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
+                                            );
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                3.0,
+                                                egui::Stroke::new(
+                                                    1.5_f32,
+                                                    if hovered {
+                                                        egui::Color32::from_rgb(75, 160, 255)
+                                                    } else {
+                                                        egui::Color32::from_rgb(78, 82, 92)
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
 
-                                        // Crisp vector "+" sign right in the center of the 16:9 card!
-                                        let c = rect.center();
-                                        let arm = (img_h * 0.20).clamp(18.0, 34.0);
-                                        let plus_col = if hovered {
-                                            egui::Color32::from_rgb(125, 195, 255)
-                                        } else {
-                                            egui::Color32::from_rgb(190, 196, 210)
-                                        };
-                                        let plus_stroke = egui::Stroke::new(4.0_f32, plus_col);
-                                        ui.painter().line_segment(
-                                            [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
-                                            plus_stroke,
-                                        );
-                                        ui.painter().line_segment(
-                                            [egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)],
-                                            plus_stroke,
-                                        );
+                                            // Crisp vector "+" sign right in the center of the 16:9 card!
+                                            let c = rect.center();
+                                            let arm = (img_h * 0.20).clamp(18.0, 34.0);
+                                            let plus_col = if hovered {
+                                                egui::Color32::from_rgb(125, 195, 255)
+                                            } else {
+                                                egui::Color32::from_rgb(190, 196, 210)
+                                            };
+                                            let plus_stroke = egui::Stroke::new(4.0_f32, plus_col);
+                                            ui.painter().line_segment(
+                                                [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
+                                                plus_stroke,
+                                            );
+                                            ui.painter().line_segment(
+                                                [egui::pos2(c.x, c.y - arm), egui::pos2(c.x, c.y + arm)],
+                                                plus_stroke,
+                                            );
 
-                                        if resp.on_hover_text("Create a new thumbnail (Ctrl+N)").clicked() {
-                                            action_new = true;
-                                        }
+                                            if resp.on_hover_text("Create a new thumbnail (Ctrl+N)").clicked() {
+                                                action_new = true;
+                                            }
 
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new("New Project")
-                                                .strong()
-                                                .size(13.0)
-                                                .color(egui::Color32::from_rgb(230, 234, 242)),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new("1920 x 1080  |  Ctrl+N")
-                                                .size(11.0)
-                                                .weak(),
-                                        );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new("New Project")
+                                                    .strong()
+                                                    .size(13.0)
+                                                    .color(egui::Color32::from_rgb(230, 234, 242)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("1920 x 1080  |  Ctrl+N")
+                                                    .size(11.0)
+                                                    .weak(),
+                                            );
+                                        });
                                     });
                                 slot_idx += 1;
                                 if slot_idx % cols == 0 {
@@ -4236,108 +4242,110 @@ impl ThumbnailApp {
                                         .corner_radius(4.0)
                                         .inner_margin(egui::Margin::same(7))
                                         .show(ui, |ui| {
-                                            ui.set_width(img_w);
-                                            let (rect, resp) = ui.allocate_exact_size(
-                                                egui::vec2(img_w, img_h),
-                                                egui::Sense::click(),
-                                            );
-                                            if let Some(tex) =
-                                                self.project_thumbs.get(&item.meta.id)
-                                            {
-                                                ui.painter().image(
-                                                    tex.id(),
-                                                    rect,
-                                                    egui::Rect::from_min_max(
-                                                        egui::pos2(0.0, 0.0),
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    egui::Color32::WHITE,
+                                            ui.vertical(|ui| {
+                                                ui.set_width(img_w);
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(img_w, img_h),
+                                                    egui::Sense::click(),
                                                 );
-                                            } else {
-                                                ui.painter().rect_filled(
-                                                    rect,
-                                                    2.0,
-                                                    egui::Color32::from_rgb(30, 30, 34),
-                                                );
-                                            }
-                                            if resp.hovered() {
-                                                ui.painter().rect_stroke(
-                                                    rect,
-                                                    0.0,
-                                                    egui::Stroke::new(
-                                                        2.0_f32,
-                                                        egui::Color32::from_rgb(100, 180, 255),
-                                                    ),
-                                                    egui::StrokeKind::Inside,
-                                                );
-                                            }
-                                            if resp.on_hover_text("Open thumbnail").clicked() {
-                                                action_open = Some(item.dir.clone());
-                                            }
-
-                                            ui.add_space(6.0);
-
-                                            if self.renaming_project_id.as_deref()
-                                                == Some(item.meta.id.as_str())
-                                            {
-                                                ui.horizontal(|ui| {
-                                                    let te = ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.rename_buf,
-                                                        )
-                                                        .desired_width(img_w - 46.0),
-                                                    );
-                                                    let enter = te.lost_focus()
-                                                        && ui.input(|k| {
-                                                            k.key_pressed(egui::Key::Enter)
-                                                        });
-                                                    if ui.small_button("OK").clicked() || enter {
-                                                        action_rename = Some((
-                                                            item.dir.clone(),
-                                                            self.rename_buf.clone(),
-                                                        ));
-                                                    }
-                                                });
-                                            } else {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&item.meta.name)
-                                                            .strong()
-                                                            .size(13.0),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            }
-
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        projects::format_relative_time(
-                                                            item.meta.updated_unix,
+                                                if let Some(tex) =
+                                                    self.project_thumbs.get(&item.meta.id)
+                                                {
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
                                                         ),
-                                                    )
-                                                    .size(11.0)
-                                                    .weak(),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui.small_button("Del").clicked() {
-                                                            action_del = Some(item.dir.clone());
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                } else {
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        2.0,
+                                                        egui::Color32::from_rgb(30, 30, 34),
+                                                    );
+                                                }
+                                                if resp.hovered() {
+                                                    ui.painter().rect_stroke(
+                                                        rect,
+                                                        0.0,
+                                                        egui::Stroke::new(
+                                                            2.0_f32,
+                                                            egui::Color32::from_rgb(100, 180, 255),
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                if resp.on_hover_text("Open thumbnail").clicked() {
+                                                    action_open = Some(item.dir.clone());
+                                                }
+
+                                                ui.add_space(6.0);
+
+                                                if self.renaming_project_id.as_deref()
+                                                    == Some(item.meta.id.as_str())
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        let te = ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.rename_buf,
+                                                            )
+                                                            .desired_width(img_w - 46.0),
+                                                        );
+                                                        let enter = te.lost_focus()
+                                                            && ui.input(|k| {
+                                                                k.key_pressed(egui::Key::Enter)
+                                                            });
+                                                        if ui.small_button("OK").clicked() || enter {
+                                                            action_rename = Some((
+                                                                item.dir.clone(),
+                                                                self.rename_buf.clone(),
+                                                            ));
                                                         }
-                                                        if ui.small_button("Copy").clicked() {
-                                                            action_dup = Some(item.dir.clone());
-                                                        }
-                                                        if ui.small_button("Rename").clicked() {
-                                                            self.renaming_project_id =
-                                                                Some(item.meta.id.clone());
-                                                            self.rename_buf =
-                                                                item.meta.name.clone();
-                                                        }
-                                                    },
-                                                );
+                                                    });
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&item.meta.name)
+                                                                .strong()
+                                                                .size(13.0),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            projects::format_relative_time(
+                                                                item.meta.updated_unix,
+                                                            ),
+                                                        )
+                                                        .size(11.0)
+                                                        .weak(),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui.small_button("Del").clicked() {
+                                                                action_del = Some(item.dir.clone());
+                                                            }
+                                                            if ui.small_button("Copy").clicked() {
+                                                                action_dup = Some(item.dir.clone());
+                                                            }
+                                                            if ui.small_button("Rename").clicked() {
+                                                                self.renaming_project_id =
+                                                                    Some(item.meta.id.clone());
+                                                                self.rename_buf =
+                                                                    item.meta.name.clone();
+                                                            }
+                                                        },
+                                                    );
+                                                });
                                             });
                                         });
 
