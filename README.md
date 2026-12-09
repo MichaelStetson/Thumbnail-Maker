@@ -18,7 +18,7 @@ The easiest way to make clean Minecraft YouTube thumbnails in the style of **[@A
 - **Full Paint.NET-style layer system:** live checkerboard miniature layer thumbnails, drag-to-reorder z-order (`Up`/`Down` or `Shift+Click` for Top/Bottom), `F4` Layer Properties modal (with live preview & Cancel revert), right-click layer menu, all 14 Paint.NET blend modes (`Normal`, `Multiply`, `Additive`, `Color Burn`, `Color Dodge`, `Reflect`, `Glow`, `Overlay`, `Difference`, `Negation`, `Lighten`, `Darken`, `Screen`, `Xor`), `0-255` opacity, and toggleable background.
 - **Paste or drop anything:** press `Ctrl+V` (supports Windows Clipboard History `Win+V`) or drag & drop `.png`, `.jpg`, `.webp`, or Paint.NET `.pdn` files straight onto the window.
 - **One-click style presets:** switch gradient/glow themes instantly (`Ctrl+1` - `Ctrl+8`) or save/load your own JSON templates.
-- **Native & lightweight:** fast Rust desktop app (Windows & Linux) + CLI batch mode for automating thumbnails.
+- **Native, lightweight & auto-updating:** fast Rust desktop app (Windows & Linux) with built-in GitHub update prompts + one-click self-update, plus CLI batch mode for automating thumbnails.
 
 ## Quick Start
 

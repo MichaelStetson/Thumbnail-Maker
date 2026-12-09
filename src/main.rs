@@ -6,6 +6,7 @@ mod model;
 mod pdn;
 mod projects;
 mod render;
+mod updater;
 
 use crate::fonts::FontLibrary;
 use crate::model::{apply_style_preset, ResolutionPreset, ThumbnailProject};
@@ -14,6 +15,7 @@ use crate::render::RenderEngine;
 use std::path::PathBuf;
 
 fn main() {
+    updater::cleanup_old_binary();
     let args: Vec<String> = std::env::args().collect();
 
     // Check if user requested headless CLI auto-generation mode (`--out` or `--help`)

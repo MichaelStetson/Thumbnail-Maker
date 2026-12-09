@@ -7,10 +7,12 @@ use crate::model::{
 use crate::pdn::load_background_image;
 use crate::projects::{self, ProjectSummary};
 use crate::render::{LayerBounds, RenderEngine};
+use crate::updater::{self, ReleaseUpdate, UpdateEvent};
 use eframe::egui;
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +145,16 @@ pub struct ThumbnailApp {
 
     status_msg: String,
     status_is_error: bool,
+
+    // GitHub Auto-Updater state
+    update_rx: Option<mpsc::Receiver<UpdateEvent>>,
+    available_update: Option<ReleaseUpdate>,
+    show_update_modal: bool,
+    update_checking: bool,
+    update_downloading: bool,
+    update_progress: (u64, u64),
+    update_error: Option<String>,
+    startup_update_checked: bool,
 }
 
 impl ThumbnailApp {
@@ -220,6 +232,14 @@ impl ThumbnailApp {
             prev_win_ctrl_v: false,
             status_msg: "Ready - Drop a screenshot, Ctrl+O to open, or Ctrl+V to paste".to_string(),
             status_is_error: false,
+            update_rx: None,
+            available_update: None,
+            show_update_modal: false,
+            update_checking: false,
+            update_downloading: false,
+            update_progress: (0, 0),
+            update_error: None,
+            startup_update_checked: false,
         };
 
         if let Some(path) = initial_bg {
@@ -1221,6 +1241,272 @@ impl ThumbnailApp {
         }
     }
 
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        if manual {
+            self.set_status("Checking GitHub for updates...", false);
+        }
+        self.update_rx = Some(updater::spawn_check(ctx.clone(), manual));
+    }
+
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            self.start_update_check(ctx, false);
+        }
+
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.update_rx = None;
+            self.update_checking = false;
+        }
+
+        for ev in events {
+            match ev {
+                UpdateEvent::CheckResult { manual, result } => {
+                    self.update_checking = false;
+                    self.update_rx = None;
+                    match result {
+                        Ok(Some(upd)) => {
+                            let skipped = updater::read_skipped_version();
+                            let is_skipped = !manual
+                                && skipped.as_deref().map(|s| s == upd.tag).unwrap_or(false);
+                            self.available_update = Some(upd.clone());
+                            if !is_skipped {
+                                self.show_update_modal = true;
+                                self.update_error = None;
+                            }
+                            if manual {
+                                self.set_status(format!("Update available: {}", upd.tag), false);
+                            }
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.set_status(
+                                    format!("Up to date (v{})", updater::CURRENT_VERSION),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.set_status(format!("Update check failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                UpdateEvent::DownloadProgress { downloaded, total } => {
+                    self.update_progress = (downloaded, total);
+                }
+                UpdateEvent::InstallReady => {
+                    self.update_downloading = false;
+                    self.update_rx = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    std::process::exit(0);
+                }
+                UpdateEvent::InstallError(err) => {
+                    self.update_downloading = false;
+                    self.update_rx = None;
+                    self.update_error = Some(err.clone());
+                    self.set_status(format!("Update failed: {err}"), true);
+                }
+            }
+        }
+    }
+
+    fn ui_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_update_modal {
+            return;
+        }
+        let Some(upd) = self.available_update.clone() else {
+            self.show_update_modal = false;
+            return;
+        };
+
+        let mut open = true;
+        let mut start_download = false;
+        let mut skip_version = false;
+        let mut close_later = false;
+
+        egui::Window::new("Update Available")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fade_in(false)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(egui::Color32::from_rgb(40, 40, 40))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(104, 104, 104),
+                    ))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                    }),
+            )
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([420.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&upd.title)
+                            .strong()
+                            .size(14.0)
+                            .color(egui::Color32::WHITE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let size_str = if upd.asset_size > 0 {
+                            format!("  ({})", updater::format_bytes(upd.asset_size))
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "v{} -> v{}{size_str}",
+                                updater::CURRENT_VERSION,
+                                upd.version
+                            ))
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(120, 190, 255)),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                if !upd.notes.is_empty() {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(30, 30, 30))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(56, 56, 60),
+                        ))
+                        .corner_radius(2.0)
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_notes_scroll")
+                                .max_height(150.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&upd.notes)
+                                            .size(11.5)
+                                            .color(egui::Color32::from_rgb(218, 222, 230)),
+                                    );
+                                });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                if self.update_downloading {
+                    let (dl, total) = self.update_progress;
+                    let frac = if total > 0 {
+                        (dl as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let label = if total > 0 {
+                        format!(
+                            "Downloading {}  ({} / {}, {:.0}%)",
+                            upd.asset_name,
+                            updater::format_bytes(dl),
+                            updater::format_bytes(total),
+                            frac * 100.0
+                        )
+                    } else {
+                        format!("Downloading {}...", upd.asset_name)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(label)
+                            .animate(true)
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "The app will automatically replace itself and restart once complete.",
+                        )
+                        .size(11.0)
+                        .weak(),
+                    );
+                } else {
+                    if let Some(err) = &self.update_error {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(255, 115, 115)),
+                        );
+                        ui.add_space(6.0);
+                    }
+
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Open Release Page")
+                            .on_hover_text("Open this release on GitHub in your browser")
+                            .clicked()
+                        {
+                            updater::open_url_in_browser(&upd.html_url);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let primary = egui::Button::new(
+                                egui::RichText::new("Update & Restart")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(45, 123, 214))
+                            .min_size(egui::vec2(124.0, 24.0));
+                            if ui.add(primary).clicked() {
+                                start_download = true;
+                            }
+                            if ui.button("Later").clicked() {
+                                close_later = true;
+                            }
+                            if ui.button("Skip").on_hover_text("Skip this version").clicked() {
+                                skip_version = true;
+                            }
+                        });
+                    });
+                }
+            });
+
+        if start_download {
+            self.update_downloading = true;
+            self.update_error = None;
+            self.update_progress = (0, upd.asset_size);
+            self.update_rx = Some(updater::spawn_download_and_install(ctx.clone(), upd));
+        } else if skip_version {
+            updater::write_skipped_version(&upd.tag);
+            self.show_update_modal = false;
+        } else if close_later || (!open && !self.update_downloading) {
+            self.show_update_modal = false;
+        }
+    }
+
     fn ensure_title_and_subtitle(&mut self) {
         if self.project.texts.is_empty() {
             let id = self.project.alloc_id();
@@ -1240,6 +1526,7 @@ impl ThumbnailApp {
 
 impl eframe::App for ThumbnailApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_update_events(ctx);
         self.ensure_title_and_subtitle();
         if !self.projects_loaded_once {
             self.refresh_projects_list(ctx);
@@ -1269,6 +1556,7 @@ impl eframe::App for ThumbnailApp {
                 }
             }
             self.ui_home_projects_screen(ctx);
+            self.ui_update_modal(ctx);
             return;
         }
 
@@ -1386,6 +1674,7 @@ impl eframe::App for ThumbnailApp {
 
         // Paint.NET F4 Layer Properties modal dialog (live preview + Cancel revert)
         self.ui_layer_properties_modal(ctx);
+        self.ui_update_modal(ctx);
 
         // Keyboard shortcuts reference popup
         if self.show_shortcuts_modal {
@@ -1747,9 +2036,43 @@ impl ThumbnailApp {
                     self.show_shortcuts_modal = true;
                     ui.close_menu();
                 }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !self.update_checking && !self.update_downloading,
+                        egui::Button::new("Check for Updates..."),
+                    )
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.start_update_check(&ctx, true);
+                    ui.close_menu();
+                }
+                ui.label(
+                    egui::RichText::new(format!("Version v{}", updater::CURRENT_VERSION))
+                        .size(11.0)
+                        .weak(),
+                );
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(upd) = self.available_update.clone() {
+                    let pill = egui::Button::new(
+                        egui::RichText::new(format!("Update {}", upd.tag))
+                            .size(11.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(45, 123, 214));
+                    if ui
+                        .add(pill)
+                        .on_hover_text("Click to download and install the latest release")
+                        .clicked()
+                    {
+                        self.show_update_modal = true;
+                    }
+                    ui.add_space(6.0);
+                }
                 let display_name = if self.current_project_id.is_some() {
                     self.current_project_name.clone()
                 } else {
@@ -4055,6 +4378,39 @@ impl ThumbnailApp {
                         .clicked()
                     {
                         projects::open_folder_in_file_manager(&projects::projects_root_dir());
+                    }
+
+                    if let Some(upd) = self.available_update.clone() {
+                        let pill = egui::Button::new(
+                            egui::RichText::new(format!("Update {}", upd.tag))
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(45, 123, 214));
+                        if ui
+                            .add(pill)
+                            .on_hover_text("Download and install the latest GitHub release")
+                            .clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !self.update_checking && !self.update_downloading,
+                            egui::Button::new(if self.update_checking {
+                                "Checking..."
+                            } else {
+                                "Check Updates"
+                            }),
+                        )
+                        .on_hover_text(format!(
+                            "Current version: v{}",
+                            updater::CURRENT_VERSION
+                        ))
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.start_update_check(&ctx, true);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
