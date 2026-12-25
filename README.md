@@ -2,7 +2,7 @@
 
 The easiest way to make clean Minecraft YouTube thumbnails in the style of **[@AssCheats](https://www.youtube.com/@AssCheats/)** (plus 3D SMP / storytelling, VS battles, clickbait arrows, and montage styles), built in Rust with instant live preview and zero Paint.NET/Photoshop hassle.
 
-![Auto Thumbnail Maker Editor](docs/editor.png)
+![Auto Thumbnail Maker Editor](docs/editor_v2.png)
 
 ## Example Thumbnails
 
