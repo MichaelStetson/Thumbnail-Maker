@@ -103,6 +103,61 @@ impl FontLibrary {
         }
     }
 
+    /// Best installed heavy/chunky display font for 3D extruded YouTube titles.
+    pub fn preferred_chunky_3d_font(&self) -> String {
+        let preferred = [
+            "proximanova_black",
+            "RF Tone Black",
+            "Morrison-Black",
+            "Product Sans Bold",
+            "Montserrat",
+            "Plumpfull",
+            "ariblk",
+            "impact",
+            "DejaVuSans-Bold",
+            "LiberationSans-Bold",
+            "NotoSans-Bold",
+        ];
+        for pref in preferred {
+            let pref_l = pref.to_lowercase();
+            if let Some(found) = self
+                .entries
+                .iter()
+                .find(|e| e.display_name.to_lowercase().contains(&pref_l))
+            {
+                return found.display_name.clone();
+            }
+        }
+        self.default_font_name.clone()
+    }
+
+    /// Best installed Minecraft pixel / monospace font for authentic nametag plates (e.g. "Opus 5.6").
+    pub fn preferred_minecraft_font(&self) -> String {
+        let preferred = [
+            "Minecraftia-Regular",
+            "Minecraftia",
+            "MultiTypePixel",
+            "Minercraftory",
+            "Minecrafter.Reg",
+            "consolab",
+            "consola",
+            "DejaVuSansMono-Bold",
+            "LiberationMono-Bold",
+            "courbd",
+        ];
+        for pref in preferred {
+            let pref_l = pref.to_lowercase();
+            if let Some(found) = self
+                .entries
+                .iter()
+                .find(|e| e.display_name.to_lowercase().contains(&pref_l))
+            {
+                return found.display_name.clone();
+            }
+        }
+        self.default_font_name.clone()
+    }
+
     pub fn load_font(&mut self, name: &str) -> Option<Arc<fontdue::Font>> {
         if let Some(f) = self.cache.get(name) {
             return Some(Arc::clone(f));

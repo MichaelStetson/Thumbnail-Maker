@@ -2,14 +2,17 @@
 
 mod app;
 mod fonts;
+mod fx;
+mod icons;
 mod model;
 mod pdn;
 mod projects;
 mod render;
 mod updater;
+mod yt_preview;
 
 use crate::fonts::FontLibrary;
-use crate::model::{apply_style_preset, ResolutionPreset, ThumbnailProject};
+use crate::model::{apply_style_preset, ResolutionPreset, ThumbnailProject, ThumbnailStyle};
 use crate::pdn::load_background_image;
 use crate::render::RenderEngine;
 use std::path::PathBuf;
@@ -87,13 +90,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let mut bg_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut preset_json: Option<PathBuf> = None;
+    let mut style_template: Option<String> = None;
     let mut style_preset: Option<String> = None;
     let mut title: Option<String> = None;
     let mut subtitle: Option<String> = None;
+    let mut nametag: Option<String> = None;
     let mut zoom_blur: Option<f32> = None;
     let mut radial_blur: Option<f32> = None;
     let mut gaussian_blur: Option<f32> = None;
     let mut no_frame = false;
+    let mut auto_enhance = false;
     let mut res_4k = false;
 
     let mut i = 0;
@@ -109,9 +115,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             "--bg" => bg_path = Some(PathBuf::from(next(&mut i)?)),
             "--out" => out_path = Some(PathBuf::from(next(&mut i)?)),
             "--project" => preset_json = Some(PathBuf::from(next(&mut i)?)),
+            "--style" => style_template = Some(next(&mut i)?),
             "--preset" => style_preset = Some(next(&mut i)?),
             "--title" => title = Some(next(&mut i)?),
             "--subtitle" => subtitle = Some(next(&mut i)?),
+            "--nametag" => nametag = Some(next(&mut i)?),
             "--zoom-blur" => {
                 zoom_blur = Some(
                     next(&mut i)?
@@ -134,6 +142,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 )
             }
             "--no-frame" => no_frame = true,
+            "--auto-enhance" => auto_enhance = true,
             "--4k" => res_4k = true,
             other => return Err(format!("Unknown option: {other}")),
         }
@@ -148,6 +157,17 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("Failed to read preset JSON: {e}"))?;
         serde_json::from_str::<ThumbnailProject>(&s)
             .map_err(|e| format!("Invalid preset JSON: {e}"))?
+    } else if let Some(ref st_key) = style_template {
+        let style = ThumbnailStyle::from_key(st_key).ok_or_else(|| {
+            format!(
+                "Unknown --style '{st_key}'. Valid: smp_3d, paintnet_classic, neon_3d, vs_battle, viral_arrow, clean_cinematic, spotlight_3d, chrome_showcase, glitch_montage, emerald_hardcore, tier_list, blank"
+            )
+        })?;
+        style.build_project(
+            fonts.default_font_name.clone(),
+            fonts.preferred_chunky_3d_font(),
+            fonts.preferred_minecraft_font(),
+        )
     } else {
         ThumbnailProject::new_default(fonts.default_font_name.clone())
     };
@@ -171,6 +191,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    if let Some(tag) = nametag {
+        if let Some(layer) = project.texts.get_mut(2) {
+            if tag.is_empty() {
+                layer.visible = false;
+            } else {
+                layer.text = tag;
+                layer.visible = true;
+            }
+        }
+    }
     if let Some(zb) = zoom_blur {
         project.blur.zoom_blur = zb;
     }
@@ -182,6 +212,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     }
     if no_frame {
         project.frame.enabled = false;
+    }
+    if auto_enhance {
+        project.apply_auto_enhance();
     }
     if res_4k {
         project.resolution = ResolutionPreset::Uhd4k;
@@ -220,16 +253,21 @@ CLI Auto-Generation Mode:
 
 Options:
   --bg <path>             Background image (PNG, JPG, WebP, BMP, or PDN)
-  --title <text>          Main title text
-  --subtitle <text>       Subtitle text (pass "" to hide)
-  --preset <name>         Style preset: pink_blue, cyan_purple, pastel_pink, neon_tri,
-                          diag_cyan_pink, indigo_mint, purple_cyan, chrome_right,
-                          sunset_fire, emerald_ice
+  --style <name>          Thumbnail style template: smp_3d, paintnet_classic, neon_3d,
+                          vs_battle, viral_arrow, clean_cinematic, spotlight_3d,
+                          chrome_showcase, glitch_montage, emerald_hardcore, tier_list, blank
+  --title <text>          Primary text layer (or Top Word in smp_3d)
+  --subtitle <text>       Secondary text layer (or Main Title in smp_3d; "" to hide)
+  --nametag <text>        Third text layer / Minecraft Nametag (e.g. "Opus 5.6")
+  --preset <name>         Paint.NET color preset: pink_blue, cyan_purple, pastel_pink,
+                          neon_tri, diag_cyan_pink, indigo_mint, purple_cyan,
+                          chrome_right, sunset_fire, emerald_ice
   --project <preset.json> Load full saved JSON preset
   --zoom-blur <0..100>    Override Zoom Blur amount
   --radial-blur <0..25>   Override Radial Spin Blur degrees
   --gaussian-blur <0..40> Override Gaussian Blur radius
   --no-frame              Disable Paint.NET inset frame
+  --auto-enhance          Apply one-click color, clarity & bloom boost
   --4k                    Export at 3840x2160
   --out <path>            Output PNG/JPG path
 "#
